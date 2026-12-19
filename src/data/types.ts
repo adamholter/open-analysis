@@ -300,7 +300,7 @@ export interface ScrapeContext {
   fetchJson<T = unknown>(url: string, init?: RequestInit): Promise<T>;
   /** Render a page in headless Chromium and return the HTML after network idle, or run a callback. */
   /** `waitUntil` defaults to "networkidle"; pass "domcontentloaded" for pages that never go idle. */
-  withPage<T>(url: string, fn: (page: import("playwright").Page) => Promise<T>, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle" }): Promise<T>;
+  withPage<T>(url: string, fn: (page: unknown) => Promise<T>, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle" }): Promise<T>;
   now: string;
   log(msg: string): void;
 }
