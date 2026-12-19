@@ -206,7 +206,7 @@ export function ModelsButton({ align = "right" }: { align?: "left" | "right" }) 
   return (
     <div ref={root} className="oa-pwrap">
       <button ref={btn} type="button" className="oa-pbtn" aria-expanded={open} aria-haspopup="dialog" onClick={toggle} title="Choose models shown across every chart on this page">
-        <span>Models · <b>{sel.shown.length}</b> of {sel.catalog.models.length}</span>
+        <span>Models · <b>{sel.shownCount}</b> of {sel.totalCount}</span>
         <IconSelector size={14} stroke={1.7} aria-hidden="true" />
       </button>
       {open && <PickerPanel onClose={close} within={root} maxHeight={place.maxHeight} above={place.above} align={align} />}

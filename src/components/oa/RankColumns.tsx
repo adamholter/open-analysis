@@ -1,7 +1,8 @@
 "use client";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { LabLogo, warmLabLogos } from "./LabLogo";
+import { LabLogo } from "./LabLogo";
+import { warmLabLogos } from "./warm-logos";
 import { effortName } from "./ModelPicker";
 import { useLabColor } from "./palette";
 import { ChartCard, levelText, saveCsv, Settings, useBars, useHover, setHover, type Bar, type BarSettings } from "./Bars";

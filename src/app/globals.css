@@ -86,7 +86,11 @@ button, [role="button"] { cursor: pointer; }
   :root:not([data-theme="light"]) .oa-llogo[data-dark-mode="flip"] img { filter: invert(1) hue-rotate(180deg); }
   :root:not([data-theme="light"]) .oa-llogo[data-dark-mode="dim"] img { filter: brightness(.88); }
 }
-.oa-lletter { color: #fff; font-weight: 600; line-height: 1; }
+.oa-lletter { color: #fff; font-weight: 600; line-height: 1; background: var(--l, var(--grey)); }
+:root[data-theme="dark"] .oa-lletter { background: var(--d, var(--grey)); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .oa-lletter { background: var(--d, var(--grey)); }
+}
 
 /* Controls & Buttons */
 .oa-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 34px; padding: 0 13px; border: 1px solid var(--hair); border-radius: var(--r); background: var(--white); color: var(--ink); font-size: 13.5px; font-weight: 500; white-space: nowrap; text-decoration: none; }

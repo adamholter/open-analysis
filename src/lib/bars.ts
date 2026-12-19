@@ -129,13 +129,14 @@ export function homeData() {
 }
 export type HomeData = ReturnType<typeof homeData>;
 
-/** Every result on one benchmark as bars (all levels), plus cost bars where runs report a cost. */
+/** Results on one benchmark for catalog models (the models the picker can toggle), plus cost bars where runs report one. The table below still lists every model. */
 export function benchmarkBars(id: string): { score: Bar[]; cost: Bar[] } {
   const { obsByBenchmark, variantsById, modelsById } = snapshotIndex();
+  const inCatalog = new Set(shellCatalog().models.map((m) => m.id));
   const score: Bar[] = [], cost: Bar[] = [];
   for (const o of obsByBenchmark.get(id) ?? []) {
     const v = variantsById.get(o.variantId), m = v && modelsById.get(v.modelId);
-    if (!v || !m) continue;
+    if (!v || !m || !inCatalog.has(m.id)) continue;
     const b = { key: `${v.id}#${score.length}`, modelId: m.id, name: m.name, labId: m.labId, effort: v.effort, ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}) };
     score.push({ ...b, value: +o.value.toPrecision(5), ...(o.costUsd != null ? { tip: [`Cost per task ${usd(o.costUsd)}`] } : {}) });
     if (o.costUsd != null && o.costUsd > 0) cost.push({ ...b, value: +o.costUsd.toPrecision(4), tip: [`Score ${+o.value.toPrecision(4)}`] });
@@ -257,7 +258,6 @@ export interface ModelHighlightRow {
 export interface ModelResultRow {
   benchmarkId: string;
   name: string;
-  description: string;
   category: string;
   categories: string[];
   publisher: string;
@@ -318,7 +318,7 @@ export function modelDetail(modelId: string) {
       const rk = ranksOn.get(r.benchmark.id)?.get(modelId);
       const access = accessOf(r.benchmark);
       return {
-        benchmarkId: r.benchmark.id, name: r.benchmark.name, description: r.benchmark.description,
+        benchmarkId: r.benchmark.id, name: r.benchmark.name,
         category: r.benchmark.category, categories: categoriesOf(r.benchmark), publisher: publisherOf(r.benchmark),
         effort: r.effort, value: r.value, unit: r.benchmark.unit, higherIsBetter: r.benchmark.higherIsBetter,
         ...(rk ? { rank: rk } : {}), ...(r.costUsd != null ? { costUsd: r.costUsd } : {}),

@@ -226,13 +226,17 @@ export interface CatModel {
   open?: boolean;
 }
 
-/** Slim shell payload passed into RootLayout (~12 KB instead of ~180 KB!). */
-export interface ShellCatalog {
+export interface ShellMeta {
   asOf: string;
   indexSize: number;
   benchmarkCount: number;
   communityCount: number;
   totalModels: number;
+  catalogCount: number;
+  defaultShownCount: number;
+}
+
+export interface ShellCatalog extends ShellMeta {
   labs: { id: string; name: string; color: string }[];
   models: CatModel[];
 }
@@ -289,12 +293,22 @@ export const shellCatalog = (): ShellCatalog => cached("shell-catalog", () => {
   const primaryCount = activeBenchmarks.filter((b) => !b.variantOf && !isSuperseded(b)).length;
   const communityCount = activeBenchmarks.filter((b) => b.community).length;
   const totalModels = snap.models.filter((m) => m.kind === "llm" && obsByModel.has(m.id)).length;
+  const d3 = new Date(snap.date); d3.setUTCMonth(d3.getUTCMonth() - 3);
+  const cutoff3 = d3.toISOString().slice(0, 10);
+  const defaultShownCount = models.filter((m) => (!m.releaseDate || m.releaseDate >= cutoff3) && m.efforts.some((e) => e !== "none")).length;
   return {
     asOf: snap.date, indexSize: idx.length, benchmarkCount: primaryCount, communityCount, totalModels,
+    catalogCount: models.length, defaultShownCount,
     labs: snap.labs.filter((l) => usedLabs.has(l.id)).map((l) => ({ id: l.id, name: l.name, color: l.color })),
     models,
   };
 });
+
+/** Tiny (~140 byte) metadata stub for RootLayout; full catalog loads once from /data/catalog.json. */
+export const shellMeta = (): ShellMeta => {
+  const c = shellCatalog();
+  return { asOf: c.asOf, indexSize: c.indexSize, benchmarkCount: c.benchmarkCount, communityCount: c.communityCount, totalModels: c.totalModels, catalogCount: c.catalogCount, defaultShownCount: c.defaultShownCount };
+};
 
 /** Compact static search payload written to public/data/search.json (~45 KB total). */
 export interface SearchIndex {

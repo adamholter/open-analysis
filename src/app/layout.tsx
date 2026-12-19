@@ -7,7 +7,7 @@ import { GlobalSearch } from "@/components/oa/GlobalSearch";
 import { Nav } from "@/components/oa/Nav";
 import { IconBrandGithub, IconPlus } from "@tabler/icons-react";
 import { snapshot } from "@/lib/data";
-import { shellCatalog } from "@/lib/views";
+import { shellMeta } from "@/lib/views";
 import { REPO } from "@/lib/site";
 import "./globals.css";
 
@@ -32,7 +32,7 @@ function Logo() {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   const snap = snapshot();
-  const cat = shellCatalog();
+  const meta = shellMeta();
   return (
     <html lang="en" className={`${geist.variable} ${geistMono.variable}`} suppressHydrationWarning>
       <head>
@@ -41,7 +41,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
       <body>
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
         <Shell>
-          <SelectionProvider catalog={cat}>
+          <SelectionProvider meta={meta}>
             <header className="oa-header">
               <div className="oa-header-in">
                 <Link href="/" className="oa-logo"><Logo />Open Analysis</Link>

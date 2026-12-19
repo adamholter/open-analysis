@@ -387,7 +387,7 @@ function BenchCard({ c, bars }: { c: BenchmarkChart; bars: Bar[] }) {
     <BarCard
       small models={false} id={`b-${c.id}`} limit={8} rows={bars} better={c.higherIsBetter ? "higher" : "lower"}
       format={f.value} axis={f.axis} max={f.max} title={c.name} valueName={c.name}
-      extra={<span className="oa-cnote" title="Selected models with a result">{n} of {sel.shown.length}</span>}
+      extra={<span className="oa-cnote" title="Selected models with a result">{n} of {sel.shownCount}</span>}
       desc={<><Link href={`/benchmarks/${c.id}`}>{c.publisher}</Link> · {categoryLabel(c.category)}{c.access === "closed" && <> · <IconLock size={11} stroke={2} className="oa-lock" aria-label="Private test set" /> private</>}{c.community && <span className="oa-badge">Community</span>}</>}
       info={c.description}
     />

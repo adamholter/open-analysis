@@ -2,7 +2,8 @@
 import Link from "next/link";
 import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { IconLock, IconLockOpen } from "@tabler/icons-react";
-import { LabLogo, warmLabLogos } from "./LabLogo";
+import { LabLogo } from "./LabLogo";
+import { warmLabLogos } from "./warm-logos";
 import type { BenchDirItem } from "@/lib/views";
 import { CATEGORIES, categoryDescription, categoryLabel } from "@/lib/categories";
 import { date } from "@/lib/format";

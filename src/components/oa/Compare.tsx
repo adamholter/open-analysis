@@ -77,6 +77,7 @@ export function Compare({ axes, caps, median }: {
   const slot = useMemo(() => new Map(catalog.models.map((m, i) => [m.id, i])), [catalog.models]);
 
   useEffect(() => {
+    if (!catalog.models.length) return;
     const fromUrl = (new URL(window.location.href).searchParams.get("c") ?? "").split(",").filter((x) => byId.has(x)).slice(0, MAX);
     const start = fromUrl.length >= 2 ? fromUrl : [...fromUrl, ...catalog.models.filter((m) => m.score != null && !fromUrl.includes(m.id)).slice(0, 2 - fromUrl.length).map((m) => m.id)];
     // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate compared models from URL

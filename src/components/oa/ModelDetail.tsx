@@ -171,7 +171,7 @@ export function ModelDetail({ id, name, labId, axes, caps, capRanks, median, bes
                 {filtered.map((r) => (
                   <tr key={r.benchmarkId}>
                     <td>
-                      <Link href={`/benchmarks/${r.benchmarkId}`} title={r.description}>{r.name}</Link>
+                      <Link href={`/benchmarks/${r.benchmarkId}`}>{r.name}</Link>
                       {r.access === "closed" && <IconLock size={11} stroke={2} className="oa-lock" aria-label="Private test set" />}
                       {r.community && <span className="oa-badge">Community</span>}
                     </td>

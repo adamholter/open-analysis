@@ -1,7 +1,8 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
-import type { Access, CatModel, ShellCatalog } from "@/lib/views";
+import type { Access, CatModel, ShellCatalog, ShellMeta } from "@/lib/views";
+import { loadCatalog } from "@/lib/client-data";
 
 /**
  * One model selection for every chart on a page. Lives in the URL query (survives reload, shareable)
@@ -100,6 +101,9 @@ export interface Selection extends SelState {
   rows: <T extends SelRow>(rows: T[], better?: (a: T, b: T) => boolean) => T[];
   benchOk: (access?: Access) => boolean;
   shown: CatModel[];
+  shownCount: number;
+  totalCount: number;
+  catalogLoaded: boolean;
   setModels: (group: CatModel[], on: boolean) => void;
   toggleVariant: (modelId: string, effort: string) => void;
   toggleEffort: (effort: string) => void;
@@ -107,27 +111,45 @@ export interface Selection extends SelState {
 
 const Ctx = createContext<Selection | null>(null);
 
-export function SelectionProvider({ catalog, children }: { catalog: ShellCatalog; children: ReactNode }) {
+export function SelectionProvider({ meta, children }: { meta: ShellMeta; children: ReactNode }) {
+  const [catalog, setCatalog] = useState<ShellCatalog>(() => ({ ...meta, labs: [], models: [] }));
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
   const [state, setState] = useState<SelState>(DEFAULTS);
   const pathname = usePathname();
   const page = useRef<string | null>(null);
   const [ready, setReady] = useState(false);
+
+  // Load the shared model picker catalog once per browser session (~7 KB gzipped) instead of repeating 34 KB in every page's HTML.
+  useEffect(() => {
+    let alive = true;
+    loadCatalog().then((cat) => {
+      if (!alive) return;
+      setCatalog(cat);
+      setCatalogLoaded(true);
+      if (page.current === pathname && window.location.search) {
+        setState(readQuery(new URLSearchParams(window.location.search), cat));
+      }
+    }).catch(() => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fetch once on mount
+  }, []);
+
   useEffect(() => {
     if (page.current === pathname) return;
     const firstPage = page.current == null;
     page.current = pathname;
-    setState(firstPage ? readQuery(new URLSearchParams(window.location.search), catalog) : DEFAULTS);
+    setState(firstPage && catalogLoaded ? readQuery(new URLSearchParams(window.location.search), catalog) : DEFAULTS);
     setReady(true);
-  }, [pathname, catalog]);
+  }, [pathname, catalog, catalogLoaded]);
   const set = useCallback((patch: Partial<SelState>) => setState((s) => ({ ...s, ...patch })), []);
   const reset = useCallback(() => setState(DEFAULTS), []);
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !catalogLoaded) return;
     const url = new URL(window.location.href);
     writeQuery(state, url.searchParams, catalog);
     const next = url.pathname + (url.searchParams.size ? `?${url.searchParams}` : "") + url.hash;
     if (next !== window.location.pathname + window.location.search + window.location.hash) window.history.replaceState(window.history.state, "", next);
-  }, [state, ready, catalog]);
+  }, [state, ready, catalog, catalogLoaded]);
 
   const value = useMemo<Selection>(() => {
     const s = state;
@@ -138,10 +160,16 @@ export function SelectionProvider({ catalog, children }: { catalog: ShellCatalog
     const inWindow = (date?: string) => !date || date >= cutoff;
     const ticked = (m: CatModel) => !off.has(m.id) && (inWindow(m.releaseDate) || on.has(m.id));
     const effortOn = (id: string, e: string) => !effortsOff.has(e) && !variantsOff.has(`${id}:${e}`);
-    const visible = (id: string) => { const m = byId.get(id); return !!m && passes(m) && ticked(m); };
+    const visible = (id: string) => {
+      if (!catalogLoaded) return true;
+      const m = byId.get(id);
+      return !!m && passes(m) && ticked(m);
+    };
     const shown = catalog.models.filter((m) => passes(m) && ticked(m) && m.efforts.some((e) => effortOn(m.id, e)));
+    const shownCount = catalogLoaded ? shown.length : meta.defaultShownCount;
+    const totalCount = catalogLoaded ? catalog.models.length : meta.catalogCount;
     const rows = <T extends SelRow>(rows: T[], better?: (a: T, b: T) => boolean) => {
-      const keep = rows.filter((r) => visible(r.modelId) && effortOn(r.modelId, r.effort));
+      const keep = rows.filter((r) => (catalogLoaded ? visible(r.modelId) : inWindow(r.releaseDate)) && effortOn(r.modelId, r.effort));
       if (s.levels === "all" || !better) return keep;
       const best = new Map<string, T>();
       for (const r of keep) { const cur = best.get(r.modelId); if (!cur || better(r, cur)) best.set(r.modelId, r); }
@@ -166,8 +194,8 @@ export function SelectionProvider({ catalog, children }: { catalog: ShellCatalog
     };
     const toggleEffort = (e: string) => set({ effortsOff: effortsOff.has(e) ? s.effortsOff.filter((x) => x !== e) : [...s.effortsOff, e] });
     const isDefault = JSON.stringify(s) === JSON.stringify(DEFAULTS);
-    return { ...s, catalog, cutoff, set, reset, isDefault, byId, passes, ticked, visible, effortOn, rows, benchOk, shown, setModels, toggleVariant, toggleEffort };
-  }, [state, catalog, set, reset]);
+    return { ...s, catalog, cutoff, set, reset, isDefault, byId, passes, ticked, visible, effortOn, rows, benchOk, shown, shownCount, totalCount, catalogLoaded, setModels, toggleVariant, toggleEffort };
+  }, [state, catalog, catalogLoaded, meta, set, reset]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 

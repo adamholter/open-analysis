@@ -4,7 +4,7 @@
  */
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { benchmarkCharts, scoreTable, searchIndex } from "../src/lib/views";
+import { benchmarkCharts, scoreTable, searchIndex, shellCatalog } from "../src/lib/views";
 import { allCapabilities } from "../src/lib/bars";
 
 const OUT = path.resolve(import.meta.dirname, "../public/data");
@@ -12,6 +12,7 @@ const OUT = path.resolve(import.meta.dirname, "../public/data");
 async function main() {
   await mkdir(OUT, { recursive: true });
   const files: [string, unknown][] = [
+    ["catalog.json", shellCatalog()],
     ["search.json", searchIndex()],
     ["benchmarks.json", benchmarkCharts()],
     ["scores.json", scoreTable()],
