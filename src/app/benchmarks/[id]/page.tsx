@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { IconAlertTriangle, IconExternalLink, IconLock, IconLockOpen } from "@tabler/icons-react";
+import { IconAlertTriangle, IconLock, IconLockOpen } from "@tabler/icons-react";
 import { BenchCharts } from "@/components/oa/BenchCharts";
 import { Info } from "@/components/oa/Bars";
 import { LabLogo } from "@/components/oa/LabLogo";
@@ -51,7 +51,7 @@ export default async function BenchmarkPage({ params }: { params: Promise<{ id: 
 
   const accessLabel = access === "closed" ? "Private" : access === "partial" ? "Partial" : access === "public" ? "Public" : "Unknown";
   const facts: [string, React.ReactNode, string?][] = [
-    [b.community ? "Maintainer" : "Publisher", <a key="p" href={b.url} rel="noreferrer" className="oa-ext">{publisherOf(b)}<IconExternalLink size={12} stroke={1.8} aria-hidden="true" /></a>],
+    [b.community ? "Maintainer" : "Publisher", <a key="p" href={b.url} rel="noreferrer" className="oa-ext">{publisherOf(b)}</a>],
     ["Category", cats.map(categoryLabel).join(" · "), categoryDescription(b.category)],
     ["Models", rows.length],
     ["Test set", (
@@ -159,7 +159,6 @@ export default async function BenchmarkPage({ params }: { params: Promise<{ id: 
                     <td className="num">
                       <a href={r.sourceUrl} rel="noreferrer" className="oa-ext" title="Open publisher source">
                         <b>{r.value.toFixed(digits)}{UNIT[b.unit]}</b>
-                        <IconExternalLink size={11} stroke={1.8} aria-hidden="true" />
                       </a>
                     </td>
                     <td className="num">{r.costUsd != null ? money(r.costUsd) : "–"}</td>

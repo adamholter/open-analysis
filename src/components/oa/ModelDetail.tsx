@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useDeferredValue, useMemo, useState } from "react";
-import { IconExternalLink, IconLock } from "@tabler/icons-react";
+import { IconLock } from "@tabler/icons-react";
 import type { ModelEffortRow, ModelHighlightRow, ModelResultRow } from "@/lib/bars";
 import { categoryLabel } from "@/lib/categories";
 import { money, rate } from "@/lib/format";
@@ -180,7 +180,7 @@ export function ModelDetail({ id, name, labId, axes, caps, capRanks, median, bes
                     <td>{r.effort === "default" ? "–" : r.effort}</td>
                     <td className="num">
                       <a href={r.sourceUrl} rel="noreferrer" className="oa-ext" title="Open publisher source">
-                        {fmtScore(r.unit, r.value)}<IconExternalLink size={11} stroke={1.8} aria-hidden="true" />
+                        {fmtScore(r.unit, r.value)}
                       </a>
                     </td>
                     <td className="num">{r.rank ? <>#{r.rank[0]} <small className="oa-muted">of {r.rank[1]}</small></> : "–"}</td>
