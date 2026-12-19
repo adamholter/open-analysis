@@ -1,24 +1,37 @@
 /**
- * Server-side chart payloads. Everything here is plain data (no functions) so it can cross into the
- * client chart components; chart formatting lives in src/lib/charts.ts.
+ * Server-side data views and static JSON builders. Everything crossing into client components is plain JSON.
  */
 import { computeIndex, selectVariants, type IndexConfig, type RankedVariant } from "@/engine";
+import { hasSubscriptionPrices } from "@/data/task-metrics";
 import type { Benchmark, BenchmarkCategory, Lab, Snapshot } from "@/data/types";
 import { metricPanels, type MetricPoint } from "@/lib/metrics";
-import { openIndexConfig, snapshot, OPEN_INDEX } from "@/lib/data";
+import {
+  accessOf,
+  benchmarkFacts,
+  hostOf,
+  isSuperseded,
+  modelFacts,
+  OPEN_INDEX,
+  openIndexConfig,
+  publisherOf,
+  snapshot,
+  snapshotIndex,
+  type Access,
+} from "@/lib/data";
 import { reasoningEffortChips } from "@/lib/filters";
-import { categoryLabel } from "@/lib/categories";
-import taskAccess from "../../config/task-access.json";
+import { categoriesOf, categoryLabel } from "@/lib/categories";
 
-/** Drop per-benchmark detail (estimates, evidence) the charts never read: keeps page payloads small. */
+/** Drop per-benchmark detail the client never reads: keeps page payloads tiny. */
 export function slim(r: RankedVariant): RankedVariant {
   const v = r.variant, m = r.model;
   return {
     rank: r.rank, score: r.score, coverage: r.coverage, measuredShare: r.measuredShare, onFrontier: r.onFrontier, values: [],
     ...(r.costUsd != null ? { costUsd: r.costUsd } : {}), ...(r.speed != null ? { speed: r.speed } : {}),
     model: { id: m.id, name: m.name, labId: m.labId, kind: m.kind, reasoning: m.reasoning, aliases: [], ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}) },
-    variant: { id: v.id, modelId: v.modelId, effort: v.effort, ...(v.configuration ? { configuration: v.configuration } : {}),
-      ...(v.sourceModel ? { sourceModel: { id: v.sourceModel.id, slug: v.sourceModel.slug, name: v.sourceModel.name, url: "" } } : {}) },
+    variant: {
+      id: v.id, modelId: v.modelId, effort: v.effort, ...(v.configuration ? { configuration: v.configuration } : {}),
+      ...(v.sourceModel ? { sourceModel: { id: v.sourceModel.id, slug: v.sourceModel.slug, name: v.sourceModel.name, url: "" } } : {}),
+    },
   };
 }
 const slimPoints = (pts: MetricPoint[]) => pts.map((p) => ({ ...p, r: slim(p.r) }));
@@ -29,11 +42,22 @@ function cached<T>(key: string, make: () => T): T {
   return memo.get(key) as T;
 }
 
-export interface IndexView { id: string; name: string; description: string; benchmarks: { id: string; name: string; share: number }[]; best: RankedVariant[]; all: RankedVariant[] }
+export interface IndexView {
+  id: string;
+  name: string;
+  description: string;
+  benchmarks: { id: string; name: string; share: number }[];
+  best: RankedVariant[];
+  all: RankedVariant[];
+}
 
 /** Charts get a year of models; the page's release-window filter (default 3 months) narrows it in the browser. */
 export const WINDOW_MONTHS = 12;
-const windowAfter = (snap: Snapshot) => { const d = new Date(snap.date); d.setUTCMonth(d.getUTCMonth() - WINDOW_MONTHS); return d.toISOString().slice(0, 10); };
+const windowAfter = (snap: Snapshot) => {
+  const d = new Date(snap.date);
+  d.setUTCMonth(d.getUTCMonth() - WINDOW_MONTHS);
+  return d.toISOString().slice(0, 10);
+};
 const windowed = (snap: Snapshot, config: IndexConfig): IndexConfig => ({ ...config, releasedAfter: windowAfter(snap) });
 
 function indexView(snap: Snapshot, base: IndexConfig, description: string): IndexView {
@@ -47,93 +71,134 @@ function indexView(snap: Snapshot, base: IndexConfig, description: string): Inde
   };
 }
 
-export const openIndexView = () => cached("open", () => indexView(snapshot(), openIndexConfig(), `Equal-weight average of ${OPEN_INDEX.benchmarks.length} independent benchmarks.`));
+export const openIndexView = () => cached("open-api", () =>
+  indexView(snapshot(), openIndexConfig("api"), `Equal-weight average of ${OPEN_INDEX.benchmarks.length} independent benchmarks.`),
+);
 
-/** Models released in the default window: the population capability indexes and benchmark charts are judged on. */
-function recentModels(snap: Snapshot) {
-  const after = windowAfter(snap);
+export const openIndexSubView = () => cached("open-sub", () => {
+  const snap = snapshot();
+  if (!hasSubscriptionPrices(snap)) return null;
+  return indexView(snap, openIndexConfig("subscription"), `Open Index priced on each lab's subscription plan.`);
+});
+
+/** Models released in the given lookback window (months). */
+function recentModels(snap: Snapshot, months = WINDOW_MONTHS) {
+  const d = new Date(snap.date);
+  d.setUTCMonth(d.getUTCMonth() - months);
+  const after = d.toISOString().slice(0, 10);
   return new Set(snap.models.filter((m) => !m.releaseDate || m.releaseDate >= after).map((m) => m.id));
 }
 
 function coverage(snap: Snapshot, recent: Set<string>) {
-  const variantModel = new Map(snap.variants.map((v) => [v.id, v.modelId]));
+  const { variantsById } = snapshotIndex();
   const out = new Map<string, Set<string>>();
   for (const o of snap.observations) {
-    const m = variantModel.get(o.variantId);
+    const m = variantsById.get(o.variantId)?.modelId;
     if (!m || !recent.has(m)) continue;
-    (out.get(o.benchmarkId) ?? out.set(o.benchmarkId, new Set()).get(o.benchmarkId)!).add(m);
+    let set = out.get(o.benchmarkId);
+    if (!set) { set = new Set(); out.set(o.benchmarkId, set); }
+    set.add(m);
   }
   return out;
 }
 
 const SCORE_UNITS = new Set(["percent", "score", "elo"]);
-const rankable = (b: Benchmark) => SCORE_UNITS.has(b.unit) && !b.proxy && b.category !== "composite" && b.category !== "cost" && b.category !== "speed" && b.category !== "reliability" && b.category !== "other";
+const NON_CAPABILITY = new Set(["composite", "cost", "speed", "reliability", "other"]);
+const rankable = (b: Benchmark) => SCORE_UNITS.has(b.unit) && !b.proxy && !NON_CAPABILITY.has(b.category);
 
-export const CAPABILITIES: { id: BenchmarkCategory; name: string }[] = (["coding", "agentic", "reasoning", "math", "knowledge", "economics", "long-context", "safety"] as BenchmarkCategory[])
-  .map((id) => ({ id, name: categoryLabel(id) }));
+/** Priors' primary capability categories, in display order. */
+export const CAPABILITIES: { id: BenchmarkCategory; name: string }[] = (
+  ["coding", "agentic", "professional", "science", "math", "reasoning", "games", "knowledge", "vision", "long-context", "creative", "safety"] as BenchmarkCategory[]
+).map((id) => ({ id, name: categoryLabel(id) }));
 
-/** One index per capability: the six best-covered benchmarks in that category, equal weight, at most two per publisher. */
+/** One index per capability: up to six best-covered current primary benchmarks (by 3-month model coverage), at most two per publisher. */
 export const capabilityIndexes = () => cached("capabilities", () => {
   const snap = snapshot();
-  const cov = coverage(snap, recentModels(snap));
+  const cov3 = coverage(snap, recentModels(snap, 3));
+  const MIRRORS = new Set(["boggs", "benchmarkheaven"]);
   return CAPABILITIES.flatMap((cap) => {
-    const perSource = new Map<string, number>();
-    const picks = snap.benchmarks.filter((b) => b.category === cap.id && rankable(b) && (cov.get(b.id)?.size ?? 0) >= 12)
-      .sort((a, b) => cov.get(b.id)!.size - cov.get(a.id)!.size)
-      .filter((b) => { const key = b.sourceId.replace(/^vals-.*/, "vals"); const n = perSource.get(key) ?? 0; perSource.set(key, n + 1); return n < 2; })
+    const perPub = new Map<string, number>();
+    const picks = snap.benchmarks
+      .filter((b) => !b.variantOf && !isSuperseded(b) && !MIRRORS.has(b.sourceId) && rankable(b) && categoriesOf(b).includes(cap.id) && (cov3.get(b.id)?.size ?? 0) >= 10)
+      .sort((a, b) => (cov3.get(b.id)?.size ?? 0) - (cov3.get(a.id)?.size ?? 0))
+      .filter((b) => {
+        const key = publisherOf(b).toLowerCase();
+        const n = perPub.get(key) ?? 0;
+        perPub.set(key, n + 1);
+        return n < 2;
+      })
       .slice(0, 6);
     if (picks.length < 2) return [];
-    const config: IndexConfig = { ...openIndexConfig(), id: `cap-${cap.id}`, name: `${cap.name} Index`, weights: Object.fromEntries(picks.map((b) => [b.id, 1])) };
+    const config: IndexConfig = { ...openIndexConfig("api"), id: `cap-${cap.id}`, name: `${cap.name} Index`, strictness: 50, weights: Object.fromEntries(picks.map((b) => [b.id, 1])) };
     return [indexView(snap, config, `Equal-weight average of ${picks.length} ${cap.name.toLowerCase()} benchmarks.`)];
   });
 });
 
 /** Points travel compactly: [index into `models`, effort, value]. Decoded on the client. */
 export type CompactPoint = [number, string, number];
-export interface BenchmarkChart { id: string; name: string; category: string; publisher: string; community: boolean; unit: string; higherIsBetter: boolean; updated?: string; models: number; description: string; access?: "public" | "closed"; points: CompactPoint[] }
+export interface BenchmarkChart {
+  id: string;
+  name: string;
+  category: string;
+  categories: string[];
+  publisher: string;
+  community: boolean;
+  unit: string;
+  higherIsBetter: boolean;
+  updated?: string;
+  models: number;
+  description: string;
+  access?: Access;
+  points: CompactPoint[];
+}
 export interface ChartModel { id: string; name: string; labId: string; releaseDate?: string }
 export interface BenchmarkCharts { models: ChartModel[]; charts: BenchmarkChart[] }
 
-/** Single-benchmark bar charts for every benchmark with enough recent models, best covered first. */
+/** Single-benchmark bar charts for every current primary benchmark with enough recent models (plus community benchmarks). */
 export const benchmarkCharts = (): BenchmarkCharts => cached("benchmarks", () => {
   const snap = snapshot();
+  const { variantsById, modelsById, obsByBenchmark } = snapshotIndex();
   const recent = recentModels(snap);
   const cov = coverage(snap, recent);
-  const variants = new Map(snap.variants.map((v) => [v.id, v]));
   const models: ChartModel[] = [], slot = new Map<string, number>();
   const modelSlot = (id: string) => {
-    if (!slot.has(id)) { const m = snap.models.find((x) => x.id === id)!; slot.set(id, models.length); models.push({ id: m.id, name: m.name, labId: m.labId, ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}) }); }
-    return slot.get(id)!;
+    let idx = slot.get(id);
+    if (idx == null) {
+      const m = modelsById.get(id)!;
+      idx = models.length;
+      slot.set(id, idx);
+      models.push({ id: m.id, name: m.name, labId: m.labId, ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}) });
+    }
+    return idx;
   };
   const charts: BenchmarkChart[] = [];
   for (const b of snap.benchmarks) {
-    if (!(rankable(b) || b.category === "composite") || (cov.get(b.id)?.size ?? 0) < 8) continue;
+    if (!b.community && (b.variantOf || isSuperseded(b))) continue;
+    if (!(rankable(b) || b.category === "composite")) continue;
+    const recentCount = cov.get(b.id)?.size ?? 0;
+    if (!b.community && recentCount < 8) continue;
     const points: CompactPoint[] = [];
-    for (const o of snap.observations) {
-      if (o.benchmarkId !== b.id || !Number.isFinite(o.value)) continue;
-      const v = variants.get(o.variantId);
-      if (!v || !recent.has(v.modelId)) continue;
+    for (const o of obsByBenchmark.get(b.id) ?? []) {
+      const v = variantsById.get(o.variantId);
+      if (!v || (!b.community && !recent.has(v.modelId))) continue;
       points.push([modelSlot(v.modelId), v.effort, +o.value.toPrecision(5)]);
     }
-    // Skip boards that are mostly zeros (e.g. sub-scores nobody passes): nothing to compare.
-    if (new Set(points.filter((p) => p[2] !== 0).map((p) => p[0])).size < 8) continue;
-    const access = accessOf(b.id);
-    charts.push({ id: b.id, name: b.name, category: b.category, publisher: publisherOf(b), community: !!b.community, unit: b.unit,
-      higherIsBetter: b.higherIsBetter, updated: b.lastUpdated, models: cov.get(b.id)!.size, description: b.description, ...(access ? { access } : {}), points });
+    if (!b.community && new Set(points.filter((p) => p[2] !== 0).map((p) => p[0])).size < 8) continue;
+    if (!points.length) continue;
+    const access = accessOf(b);
+    charts.push({
+      id: b.id, name: b.name, category: b.category, categories: categoriesOf(b), publisher: publisherOf(b), community: !!b.community, unit: b.unit,
+      higherIsBetter: b.higherIsBetter, updated: b.lastUpdated, models: b.community ? new Set(points.map((p) => p[0])).size : recentCount,
+      description: b.description, ...(access ? { access } : {}), points,
+    });
   }
   return { models, charts: charts.sort((a, b) => b.models - a.models) };
 });
 
-export function publisherOf(b: Benchmark): string {
-  if (b.community) return b.maintainer ?? "Community";
-  const known: Record<string, string> = { aa: "Artificial Analysis", openrouter: "OpenRouter", arena: "LMArena", arcagi: "ARC Prize", frontiermath: "Epoch AI", "epoch-furniture": "Epoch AI", simplebench: "SimpleBench", terminalbench: "Terminal-Bench", deepswe: "Datacurve", frontierswe: "FrontierSWE", frontiercode: "Cognition", bsbench: "Peter Gostev", andonlabs: "Andon Labs", weirdml: "WeirdML", zapier: "Zapier", roboflow: "Roboflow", osworld: "OSWorld", scale: "Scale AI", "scale-hss": "Scale AI", simpleqa: "SimpleQA", voxelbench: "VoxelBench", minebench: "MineBench", slopalytics: "Slopalytics", posttrainbench: "PostTrainBench", exploitbench: "ExploitBench", programbench: "ProgramBench", realapipricing: "Real API Pricing" };
-  return known[b.sourceId] ?? (b.sourceId.startsWith("vals") ? "Vals AI" : b.sourceId);
-}
-
-/** Metric panels (latency, tokens, time per task, release date, uptime, usage) as plain points, on the Open Index ranking. */
+/** Metric panels (time per task, latency, output tokens, speed, cost) on the Open Index ranking. */
 export const metricViews = () => cached("metrics", () => {
   const snap = snapshot();
-  const config = windowed(snap, openIndexConfig());
+  const config = windowed(snap, openIndexConfig("api"));
   const result = computeIndex(snap, config);
   const ranked = selectVariants(result.ranked, "all");
   const panels = metricPanels(snap, ranked).filter((p) => p.chart).map((p) => ({ id: p.id, title: p.title, desc: p.desc, points: slimPoints(p.chart!.points(ranked)) }));
@@ -142,147 +207,245 @@ export const metricViews = () => cached("metrics", () => {
   return { panels, speed, cost };
 });
 
-export interface OpennessRow { open: RankedVariant[]; closed: RankedVariant[] }
-
-/** Open Index split by open weights (AA model metadata), best effort per model. */
-export const openness = () => cached("openness", () => {
-  const snap = snapshot();
-  const open = new Map<string, boolean>();
-  for (const v of snap.variants) {
-    if (open.has(v.modelId)) continue;
-    for (const sm of v.sourceModels ?? (v.sourceModel ? [v.sourceModel] : [])) {
-      const flag = sm.metadata?.isOpenWeights;
-      if (typeof flag === "boolean") { open.set(v.modelId, flag); break; }
-    }
-  }
-  const { best, all } = openIndexView();
-  return {
-    open: best.filter((r) => open.get(r.model.id) === true), closed: best.filter((r) => open.get(r.model.id) === false), known: open,
-    openAll: all.filter((r) => open.get(r.model.id) === true),
-  };
-});
-
-/** Provider count per model (OpenRouter), on each model's best Open Index effort. */
-export const providers = () => cached("providers", () => {
-  const snap = snapshot();
-  const variantModel = new Map(snap.variants.map((v) => [v.id, v.modelId]));
-  const count = new Map<string, number>();
-  for (const o of snap.observations) if (o.benchmarkId === "openrouter-providers") { const m = variantModel.get(o.variantId); if (m) count.set(m, Math.max(count.get(m) ?? 0, o.value)); }
-  return openIndexView().all.filter((r) => count.has(r.model.id)).map((r) => ({ x: count.get(r.model.id)!, r }));
-});
-
-/** Everything the page-wide model picker needs: one row per model (best score) and the efforts that exist. */
-export const pickerData = () => cached("picker", () => {
-  const { all } = openIndexView();
-  const best = new Map<string, PickerRow>();
-  const efforts = new Map<string, Set<string>>();
-  for (const r of all) {
-    const cur = best.get(r.model.id);
-    if (!cur || r.score > cur.score) best.set(r.model.id, { id: r.model.id, name: r.model.name, labId: r.model.labId, ...(r.model.releaseDate ? { releaseDate: r.model.releaseDate } : {}), score: r.score, efforts: [] });
-    efforts.set(r.model.id, (efforts.get(r.model.id) ?? new Set()).add(r.variant.effort));
-  }
-  for (const m of best.values()) m.efforts = reasoningEffortChips([...efforts.get(m.id)!]);
-  const dates = Object.fromEntries(snapshot().models.flatMap((m) => (m.releaseDate && m.releaseDate >= windowAfter(snapshot()) ? [[m.id, m.releaseDate] as const] : [])));
-  return { asOf: snapshot().date, models: [...best.values()].sort((a, b) => b.score - a.score), efforts: [...new Set([...all.map((r) => r.variant.effort), ...snapshot().variants.map((v) => v.effort)])], dates };
-});
-export interface PickerRow { id: string; name: string; labId: string; releaseDate?: string; score: number; /** Reasoning efforts this model is ranked at, in display order. */ efforts: string[] }
-
 export const labs = (): Lab[] => snapshot().labs;
 
-/** Every measured result for one benchmark (all release dates), as bar points. */
-export function benchmarkPoints(id: string): MetricPoint[] {
-  const snap = snapshot();
-  const models = new Map(snap.models.map((m) => [m.id, m]));
-  const variants = new Map(snap.variants.map((v) => [v.id, v]));
-  return slimPoints(snap.observations.flatMap((o) => {
-    if (o.benchmarkId !== id) return [];
-    const v = variants.get(o.variantId), m = v && models.get(v.modelId);
-    return v && m && Number.isFinite(o.value) ? [{ x: o.value, r: { variant: v, model: m, score: o.value, coverage: 1, measuredShare: 1, values: [], onFrontier: false, rank: 0 } }] : [];
-  }));
+/** A model as the shared picker sees it: best Open Index level, coverage, cost and speed. */
+export interface CatModel {
+  id: string;
+  name: string;
+  labId: string;
+  releaseDate?: string;
+  efforts: string[];
+  score?: number;
+  effort?: string;
+  measured: number;
+  results: number;
+  cost?: number;
+  costSub?: number;
+  speed?: number;
+  open?: boolean;
 }
 
-/** Whether a benchmark publishes its tasks (config/task-access.json); unknown when not listed. */
-export type Access = "public" | "closed" | undefined;
-const PUBLIC = new Set(taskAccess.public), CLOSED = new Set(taskAccess.closed);
-export const accessOf = (id: string): Access => (CLOSED.has(id) ? "closed" : PUBLIC.has(id) ? "public" : undefined);
-
-/** A model as every picker, preset and search sees it: best Open Index level, its coverage, cost and speed. */
-export interface CatModel { id: string; name: string; labId: string; releaseDate?: string; efforts: string[];
-  /** Best Open Index score and its level; absent for models the index doesn't rank. */ score?: number; effort?: string;
-  /** Index benchmarks with a measured result, out of `indexSize`. */ measured: number; results: number; cost?: number; speed?: number; open?: boolean }
-export interface CatBench { id: string; name: string; category: string; publisher: string; models: number; community?: boolean; access?: "public" | "closed"; cost?: boolean; updated?: string }
-export interface Catalog { asOf: string; indexSize: number; labs: { id: string; name: string; color: string }[]; models: CatModel[]; benchmarks: CatBench[];
-  /** Models with results that are not on the Open Index (older or too few results), for search: [id, name, labId]. */ others: [string, string, string][] }
+/** Slim shell payload passed into RootLayout (~12 KB instead of ~180 KB!). */
+export interface ShellCatalog {
+  asOf: string;
+  indexSize: number;
+  benchmarkCount: number;
+  communityCount: number;
+  totalModels: number;
+  labs: { id: string; name: string; color: string }[];
+  models: CatModel[];
+}
 
 /** Models the picker offers besides the Open Index ones: released in the chart window with results on this many benchmarks. */
-const EXTRA_MIN_RESULTS = 30;
+const EXTRA_MIN_RESULTS = 25;
 
-/** Everything the shared model selection and the header search need, on every page. */
-export const catalog = (): Catalog => cached("catalog", () => {
+export const shellCatalog = (): ShellCatalog => cached("shell-catalog", () => {
   const snap = snapshot();
+  const { obsByModel, obsByBenchmark, variantsByModel } = snapshotIndex();
   const { all, benchmarks: idx } = openIndexView();
-  const open = openness().known;
-  const variantModel = new Map(snap.variants.map((v) => [v.id, v]));
-  const benchOf = new Map<string, Set<string>>(), effortsOf = new Map<string, Set<string>>(), counts = new Map<string, Set<string>>(), costed = new Set<string>();
-  for (const o of snap.observations) {
-    const v = variantModel.get(o.variantId); if (!v) continue;
-    if (o.costUsd != null && o.costUsd > 0) costed.add(o.benchmarkId);
-    (benchOf.get(v.modelId) ?? benchOf.set(v.modelId, new Set()).get(v.modelId)!).add(o.benchmarkId);
-    (effortsOf.get(v.modelId) ?? effortsOf.set(v.modelId, new Set()).get(v.modelId)!).add(v.effort);
-    (counts.get(o.benchmarkId) ?? counts.set(o.benchmarkId, new Set()).get(o.benchmarkId)!).add(v.modelId);
+  const sub = openIndexSubView();
+  const subCostByModel = new Map<string, number>();
+  if (sub) {
+    for (const r of sub.best) if (r.costUsd != null) subCostByModel.set(r.model.id, +r.costUsd.toPrecision(4));
   }
   const best = new Map<string, RankedVariant>(), efforts = new Map<string, Set<string>>();
   for (const r of all) {
     const cur = best.get(r.model.id);
     if (!cur || r.score > cur.score) best.set(r.model.id, r);
-    efforts.set(r.model.id, (efforts.get(r.model.id) ?? new Set()).add(r.variant.effort));
+    let set = efforts.get(r.model.id);
+    if (!set) { set = new Set(); efforts.set(r.model.id, set); }
+    set.add(r.variant.effort);
   }
-  const ranked: CatModel[] = [...best.values()].sort((a, b) => b.score - a.score).map((r) => ({
-    id: r.model.id, name: r.model.name, labId: r.model.labId, ...(r.model.releaseDate ? { releaseDate: r.model.releaseDate } : {}),
-    efforts: reasoningEffortChips([...efforts.get(r.model.id)!]), score: +r.score.toFixed(2), effort: r.variant.effort,
-    measured: Math.round(r.measuredShare * idx.length), results: benchOf.get(r.model.id)?.size ?? 0,
-    ...(r.costUsd != null ? { cost: +r.costUsd.toPrecision(4) } : {}), ...(r.speed != null ? { speed: +r.speed.toFixed(1) } : {}),
-    ...(open.has(r.model.id) ? { open: open.get(r.model.id) } : {}),
-  }));
+  const benchCountOf = (modelId: string) => new Set((obsByModel.get(modelId) ?? []).map((o) => o.benchmarkId)).size;
+  const ranked: CatModel[] = [...best.values()].sort((a, b) => b.score - a.score).map((r) => {
+    const open = modelFacts(r.model.id)?.openWeights;
+    const subCost = subCostByModel.get(r.model.id);
+    return {
+      id: r.model.id, name: r.model.name, labId: r.model.labId, ...(r.model.releaseDate ? { releaseDate: r.model.releaseDate } : {}),
+      efforts: reasoningEffortChips([...efforts.get(r.model.id)!]), score: +r.score.toFixed(2), effort: r.variant.effort,
+      measured: Math.round(r.measuredShare * idx.length), results: benchCountOf(r.model.id),
+      ...(r.costUsd != null ? { cost: +r.costUsd.toPrecision(4) } : {}),
+      ...(subCost != null ? { costSub: subCost } : {}),
+      ...(r.speed != null ? { speed: +r.speed.toFixed(1) } : {}),
+      ...(open !== undefined ? { open } : {}),
+    };
+  });
   const inIndex = new Set(ranked.map((m) => m.id)), after = windowAfter(snap);
-  const extra: CatModel[] = snap.models.filter((m) => m.kind === "llm" && !inIndex.has(m.id) && m.releaseDate && m.releaseDate >= after && (benchOf.get(m.id)?.size ?? 0) >= EXTRA_MIN_RESULTS)
-    .map((m) => ({ id: m.id, name: m.name, labId: m.labId, releaseDate: m.releaseDate, efforts: reasoningEffortChips([...effortsOf.get(m.id)!]), measured: 0, results: benchOf.get(m.id)!.size, ...(open.has(m.id) ? { open: open.get(m.id) } : {}) }))
+  const extra: CatModel[] = snap.models
+    .filter((m) => m.kind === "llm" && !inIndex.has(m.id) && m.releaseDate && m.releaseDate >= after && benchCountOf(m.id) >= EXTRA_MIN_RESULTS)
+    .map((m) => {
+      const open = modelFacts(m.id)?.openWeights;
+      const es = reasoningEffortChips([...new Set((variantsByModel.get(m.id) ?? []).map((v) => v.effort))]);
+      return {
+        id: m.id, name: m.name, labId: m.labId, releaseDate: m.releaseDate, efforts: es,
+        measured: 0, results: benchCountOf(m.id), ...(open !== undefined ? { open } : {}),
+      };
+    })
     .sort((a, b) => b.results - a.results);
   const models = [...ranked, ...extra];
-  const used = new Set(models.map((m) => m.labId));
-  const benchmarks: CatBench[] = snap.benchmarks.filter((b) => counts.has(b.id)).map((b) => {
-    const access = accessOf(b.id);
-    return { id: b.id, name: b.name, category: b.category, publisher: publisherOf(b), models: counts.get(b.id)!.size, ...(b.community ? { community: true } : {}), ...(access ? { access } : {}),
-      ...(costed.has(b.id) ? { cost: true } : {}), ...(b.lastUpdated ? { updated: b.lastUpdated } : {}) };
-  }).sort((a, b) => b.models - a.models);
-  const listed = new Set(models.map((m) => m.id));
-  const others = snap.models.filter((m) => m.kind === "llm" && !listed.has(m.id) && benchOf.has(m.id)).map((m) => [m.id, m.name, m.labId] as [string, string, string]);
-  const labIds = new Set([...used, ...others.map((o) => o[2])]);
-  return { asOf: snap.date, indexSize: idx.length, labs: snap.labs.filter((l) => labIds.has(l.id)).map((l) => ({ id: l.id, name: l.name, color: l.color })), models, benchmarks, others };
+  const usedLabs = new Set(models.map((m) => m.labId));
+  const activeBenchmarks = snap.benchmarks.filter((b) => !b.proxy && obsByBenchmark.has(b.id));
+  const primaryCount = activeBenchmarks.filter((b) => !b.variantOf && !isSuperseded(b)).length;
+  const communityCount = activeBenchmarks.filter((b) => b.community).length;
+  const totalModels = snap.models.filter((m) => m.kind === "llm" && obsByModel.has(m.id)).length;
+  return {
+    asOf: snap.date, indexSize: idx.length, benchmarkCount: primaryCount, communityCount, totalModels,
+    labs: snap.labs.filter((l) => usedLabs.has(l.id)).map((l) => ({ id: l.id, name: l.name, color: l.color })),
+    models,
+  };
 });
 
-/** One benchmark's results for the catalog's models: [model index, best value, its level, cost per task]. */
-export type ScoreCell = [number, number, string, number?];
-export interface ScoreBench { id: string; name: string; category: string; unit: string; higher: boolean; publisher: string; community?: boolean; access?: "public" | "closed"; description: string; cells: ScoreCell[] }
+/** Compact static search payload written to public/data/search.json (~45 KB total). */
+export interface SearchIndex {
+  labs: Record<string, string>;
+  /** [id, name, labId, scoreOrNegResults] — positive = Open Index score, negative = -benchmark count */
+  models: [string, string, string, number][];
+  /** [id, name, category, publisher, modelCount, flags: 1=community 2=closed 4=partial 8=olderOrSplit] */
+  benchmarks: [string, string, string, string, number, number][];
+}
 
-/** Best result per catalog model on every benchmark that at least three of them have: the data for Build your index and Compare. */
+export const searchIndex = (): SearchIndex => cached("search-index", () => {
+  const snap = snapshot();
+  const { obsByModel, obsByBenchmark, variantsById } = snapshotIndex();
+  const cat = shellCatalog();
+  const scoreById = new Map(cat.models.filter((m) => m.score != null).map((m) => [m.id, m.score!]));
+  const models: [string, string, string, number][] = snap.models
+    .filter((m) => m.kind === "llm" && obsByModel.has(m.id))
+    .map((m) => {
+      const sc = scoreById.get(m.id);
+      const cnt = new Set((obsByModel.get(m.id) ?? []).map((o) => o.benchmarkId)).size;
+      return [m.id, m.name, m.labId, sc != null ? sc : -cnt] as [string, string, string, number];
+    })
+    .sort((a, b) => {
+      const aRanked = a[3] >= 0 ? 1 : 0, bRanked = b[3] >= 0 ? 1 : 0;
+      if (aRanked !== bRanked) return bRanked - aRanked;
+      return b[3] - a[3];
+    });
+  const benchmarks: [string, string, string, string, number, number][] = snap.benchmarks
+    .filter((b) => !b.proxy && obsByBenchmark.has(b.id))
+    .map((b) => {
+      const ms = new Set((obsByBenchmark.get(b.id) ?? []).map((o) => variantsById.get(o.variantId)?.modelId).filter(Boolean)).size;
+      const access = accessOf(b);
+      const flags = (b.community ? 1 : 0) | (access === "closed" ? 2 : 0) | (access === "partial" ? 4 : 0) | (b.variantOf || isSuperseded(b) ? 8 : 0);
+      return [b.id, b.name, b.category, publisherOf(b), ms, flags] as [string, string, string, string, number, number];
+    })
+    .sort((a, b) => (a[5] & 8) - (b[5] & 8) || b[4] - a[4]);
+  const labs = Object.fromEntries(snap.labs.map((l) => [l.id, l.name]));
+  return { labs, models, benchmarks };
+});
+
+/** Rich directory item for /benchmarks. */
+export interface BenchDirItem {
+  id: string;
+  name: string;
+  category: string;
+  categories: string[];
+  publisher: string;
+  host: string;
+  description: string;
+  models: number;
+  leader?: { id: string; name: string; labId: string };
+  community?: boolean;
+  access?: Access;
+  grading?: string;
+  cost?: boolean;
+  updated?: string;
+  inIndex?: boolean;
+  superseded?: boolean;
+  variantOf?: string;
+  splits?: number;
+}
+
+export const benchmarkDirectory = (): BenchDirItem[] => cached("bench-dir", () => {
+  const snap = snapshot();
+  const { obsByBenchmark, variantsById, modelsById, splitsByParent } = snapshotIndex();
+  const indexIds = new Set(OPEN_INDEX.benchmarks.map((x) => x.id));
+  const out: BenchDirItem[] = [];
+  for (const b of snap.benchmarks) {
+    if (b.proxy) continue;
+    const obs = obsByBenchmark.get(b.id);
+    if (!obs?.length) continue;
+    const seen = new Set<string>();
+    let bestVal = b.higherIsBetter ? -Infinity : Infinity;
+    let bestModelId: string | undefined;
+    let hasCost = false;
+    for (const o of obs) {
+      const v = variantsById.get(o.variantId);
+      if (!v) continue;
+      seen.add(v.modelId);
+      if (o.costUsd != null && o.costUsd > 0) hasCost = true;
+      if (b.higherIsBetter ? o.value > bestVal : o.value < bestVal) {
+        bestVal = o.value;
+        bestModelId = v.modelId;
+      }
+    }
+    const leaderModel = bestModelId ? modelsById.get(bestModelId) : undefined;
+    const facts = benchmarkFacts(b);
+    const access = accessOf(b);
+    const sup = isSuperseded(b);
+    const splits = splitsByParent.get(b.id)?.length ?? 0;
+    out.push({
+      id: b.id, name: b.name, category: b.category, categories: categoriesOf(b),
+      publisher: publisherOf(b), host: hostOf(b.url), description: b.description, models: seen.size,
+      ...(leaderModel ? { leader: { id: leaderModel.id, name: leaderModel.name, labId: leaderModel.labId } } : {}),
+      ...(b.community ? { community: true } : {}),
+      ...(access ? { access } : {}),
+      ...(facts.grading ? { grading: facts.grading } : {}),
+      ...(hasCost ? { cost: true } : {}),
+      ...(b.lastUpdated ? { updated: b.lastUpdated } : {}),
+      ...(indexIds.has(b.id) ? { inIndex: true } : {}),
+      ...(sup ? { superseded: true } : {}),
+      ...(b.variantOf ? { variantOf: b.variantOf } : {}),
+      ...(splits ? { splits } : {}),
+    });
+  }
+  return out.sort((a, b) => Number(Boolean(b.inIndex)) - Number(Boolean(a.inIndex)) || Number(Boolean(b.community)) - Number(Boolean(a.community)) || b.models - a.models);
+});
+
+/** One benchmark's results for the catalog's models: [model index, best value, its level, cost per task?]. */
+export type ScoreCell = [number, number, string, number?];
+export interface ScoreBench {
+  id: string;
+  name: string;
+  category: string;
+  unit: string;
+  higher: boolean;
+  publisher: string;
+  community?: boolean;
+  access?: Access;
+  description: string;
+  cells: ScoreCell[];
+}
+
+/** Best result per shellCatalog model on every current primary benchmark with >=3 catalog models. */
 export const scoreTable = (): ScoreBench[] => cached("scores", () => {
   const snap = snapshot();
-  const slot = new Map(catalog().models.map((m, i) => [m.id, i]));
-  const variants = new Map(snap.variants.map((v) => [v.id, v]));
-  const byBench = new Map<string, Map<number, ScoreCell>>();
-  const bench = new Map(snap.benchmarks.map((b) => [b.id, b]));
-  for (const o of snap.observations) {
-    const v = variants.get(o.variantId), b = bench.get(o.benchmarkId);
-    const i = v && slot.get(v.modelId);
-    if (i == null || !b || !Number.isFinite(o.value) || !(rankable(b) || b.category === "composite")) continue;
-    const cells = byBench.get(b.id) ?? byBench.set(b.id, new Map()).get(b.id)!;
-    const cur = cells.get(i);
-    if (cur && (b.higherIsBetter ? cur[1] >= o.value : cur[1] <= o.value)) continue;
-    cells.set(i, [i, +o.value.toPrecision(5), v!.effort, ...(o.costUsd != null ? [+o.costUsd.toPrecision(4)] : [])] as ScoreCell);
+  const { obsByBenchmark, variantsById } = snapshotIndex();
+  const slot = new Map(shellCatalog().models.map((m, i) => [m.id, i]));
+  const out: ScoreBench[] = [];
+  for (const b of snap.benchmarks) {
+    if (!b.community && (b.variantOf || isSuperseded(b))) continue;
+    if (!(rankable(b) || b.category === "composite")) continue;
+    const cells = new Map<number, ScoreCell>();
+    for (const o of obsByBenchmark.get(b.id) ?? []) {
+      const v = variantsById.get(o.variantId);
+      const i = v && slot.get(v.modelId);
+      if (i == null) continue;
+      const cur = cells.get(i);
+      if (cur && (b.higherIsBetter ? cur[1] >= o.value : cur[1] <= o.value)) continue;
+      cells.set(i, [i, +o.value.toPrecision(5), v!.effort, ...(o.costUsd != null ? [+o.costUsd.toPrecision(4)] : [])] as ScoreCell);
+    }
+    if (cells.size < 3) continue;
+    const access = accessOf(b);
+    out.push({
+      id: b.id, name: b.name, category: b.category, unit: b.unit, higher: b.higherIsBetter,
+      publisher: publisherOf(b), ...(b.community ? { community: true } : {}), ...(access ? { access } : {}),
+      description: b.description, cells: [...cells.values()],
+    });
   }
-  return [...byBench.entries()].filter(([, c]) => c.size >= 3).map(([id, c]) => {
-    const b = bench.get(id)!, access = accessOf(id);
-    return { id, name: b.name, category: b.category, unit: b.unit, higher: b.higherIsBetter, publisher: publisherOf(b), ...(b.community ? { community: true } : {}), ...(access ? { access } : {}), description: b.description, cells: [...c.values()] };
-  }).sort((a, b) => b.cells.length - a.cells.length);
+  return out.sort((a, b) => b.cells.length - a.cells.length);
 });
+
+export { accessOf, publisherOf };
+export type { Access };

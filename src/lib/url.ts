@@ -1,6 +1,7 @@
 import { isCostBasis } from "../data/subscription";
 import { isTaskMetricSource } from "../data/task-metrics";
-import { DEFAULT_CUTOFF, type IndexConfig } from "../engine";
+import { isSpeedTierChoice } from "../data/speed-tiers";
+import { DEFAULT_CUTOFF, EFFORT_CHOICES, isScoringMethod, type IndexConfig } from "../engine";
 import { FOCUS_IDS, type FocusId } from "../data/types";
 
 /**
@@ -32,18 +33,30 @@ export function encodeIndex(c: FromPage, keepPage = false): string {
   if (c.strictness != null) parts.push(`strict=${round(c.strictness)}`);
   if (c.rankingVariants) parts.push(`bars=${c.rankingVariants}`);
   if (c.paretoVariants) parts.push(`pareto=${c.paretoVariants}`);
+  if (c.efforts) parts.push(`eff=${c.efforts.join(",")}`);
+  if (c.speedTiers?.length) parts.push(`tier=${c.speedTiers.join(",")}`);
+  if (c.rankingEfforts) parts.push(`reff=${c.rankingEfforts.join(",")}`);
+  if (c.taskColumns) parts.push("task=1");
   if (c.cutoff !== DEFAULT_CUTOFF) parts.push(`cut=${round(c.cutoff)}`);
   if (!c.estimateMissing) parts.push("est=0");
   if (c.variants !== "all") parts.push(`var=${c.variants}`);
   if (c.effortMatching) parts.push(`effort=${c.effortMatching}`);
   if (c.labs?.length) parts.push(`labs=${c.labs.join(",")}`);
-  if (c.excludeModels?.length) parts.push(`ex=${c.excludeModels.join(",")}`);
+  if (c.excludeModels) parts.push(`ex=${c.excludeModels.join(",")}`);
   if (c.onlyModels !== undefined) parts.push(`only=${c.onlyModels.join(",")}`);
   if (c.releasedAfter !== undefined) parts.push(`after=${c.releasedAfter}`);
-  if (c.costSource && c.costSource !== "aa") parts.push(`costsrc=${c.costSource}`);
+  if (c.costSource) parts.push(`costsrc=${c.costSource}`);
   if (c.costBasis === "api") parts.push(`costbasis=${c.costBasis}`);
-  if (c.timeSource && c.timeSource !== "aa") parts.push(`timesrc=${c.timeSource}`);
+  if (c.planResets === true) parts.push("resets=on");
+  if (c.fableResets !== undefined && Number.isInteger(c.fableResets) && c.fableResets >= 0 && c.fableResets <= 3 && c.fableResets !== 1) parts.push(`fresets=${c.fableResets}`);
+  if (c.freeTiers === false) parts.push("free=off");
+  else if (c.freeTiers === "limited") parts.push("free=limited");
+  if (c.planReading && /^[a-z0-9-]{1,24}$/.test(c.planReading)) parts.push(`reading=${c.planReading}`);
+  if (c.subscriptionPlans && Object.keys(c.subscriptionPlans).length) parts.push(`plans=${Object.entries(c.subscriptionPlans).sort(([a], [b]) => a.localeCompare(b)).map(([lab, plan]) => `${lab}:${encodeURIComponent(plan)}`).join(",")}`);
+  if (c.timeSource) parts.push(`timesrc=${c.timeSource}`);
   if (c.focus) parts.push(`focus=${c.focus}`);
+  // The scoring method: absent is the weighted average, so links made before it existed read the same.
+  if (isScoringMethod(c.scoring)) parts.push(`score=${c.scoring}`);
   if (c.highlight?.length) parts.push(`hl=${c.highlight.join(",")}`);
   if (keepPage && c.page) parts.push(`page=${c.page}`);
   return parts.join("|");
@@ -81,6 +94,10 @@ export function decodeIndex(s: string, id: string): IndexConfig | null {
     else if (k === "strict" && Number.isFinite(Number(v))) c.strictness = Math.max(0, Math.min(100, Number(v)));
     else if (k === "bars" && (v === "all" || v === "best")) c.rankingVariants = v;
     else if (k === "pareto" && (v === "all" || v === "best")) c.paretoVariants = v;
+    else if (k === "eff") c.efforts = v.split(",").filter((e) => (EFFORT_CHOICES as readonly string[]).includes(e));
+    else if (k === "tier") { const tiers = v.split(",").filter(isSpeedTierChoice); if (tiers.length) c.speedTiers = tiers; }
+    else if (k === "reff") c.rankingEfforts = v.split(",").filter((e) => (EFFORT_CHOICES as readonly string[]).includes(e));
+    else if (k === "task") c.taskColumns = v === "1" || undefined;
     else if (k === "cut") { const n = parseFloat(v); if (Number.isFinite(n)) c.cutoff = n; }
     else if (k === "est") c.estimateMissing = v !== "0";
     else if (k === "var" && (v === "all" || v === "best")) c.variants = v;
@@ -91,8 +108,15 @@ export function decodeIndex(s: string, id: string): IndexConfig | null {
     else if (k === "after") c.releasedAfter = v;
     else if (k === "costsrc" && isTaskMetricSource(v)) c.costSource = v;
     else if (k === "costbasis" && isCostBasis(v)) c.costBasis = v;
+    else if (k === "resets" && v === "on") c.planResets = true;
+    else if (k === "fresets" && /^[0-3]$/.test(v)) c.fableResets = Number(v);
+    else if (k === "free" && v === "off") c.freeTiers = false;
+    else if (k === "free" && v === "limited") c.freeTiers = "limited";
+    else if (k === "reading" && /^[a-z0-9-]{1,24}$/.test(v)) c.planReading = v;
+    else if (k === "plans") { const plans = Object.fromEntries(v.split(",").flatMap((e) => { const at = e.indexOf(":"); if (at < 1) return []; try { return [[e.slice(0, at), decodeURIComponent(e.slice(at + 1))]]; } catch { return []; } }).filter(([, plan]) => plan)); if (Object.keys(plans).length) c.subscriptionPlans = plans; }
     else if (k === "timesrc" && isTaskMetricSource(v)) c.timeSource = v;
     else if (k === "focus" && FOCUS_IDS.includes(v as FocusId)) c.focus = v as FocusId;
+    else if (k === "score" && isScoringMethod(v)) c.scoring = v;
     else if (k === "hl") c.highlight = v.split(",").filter(Boolean).slice(0, 12);
     else if (k === "page" && v) (c as FromPage).page = v;
   }

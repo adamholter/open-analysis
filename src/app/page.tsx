@@ -1,15 +1,14 @@
 import Link from "next/link";
 import { SideNav } from "@/components/oa/SideNav";
-import { Benchmarks, BuildIndex, Capabilities, Community, Cost, IndexSection, Speed } from "@/components/oa/Home";
+import { Benchmarks, BuildIndex, Capabilities, Community, CostSpeed, IndexSection } from "@/components/oa/Home";
 import { homeData } from "@/lib/bars";
-import { snapshot } from "@/lib/data";
+import { date } from "@/lib/format";
 
 const SECTIONS = [
   { id: "intelligence", label: "Open Index" },
-  { id: "your-index-section", label: "Your index" },
+  { id: "cost", label: "Cost & speed" },
   { id: "capabilities", label: "Capabilities" },
-  { id: "cost", label: "Cost" },
-  { id: "speed", label: "Speed" },
+  { id: "your-index-section", label: "Your index" },
   { id: "benchmarks", label: "Benchmarks" },
   { id: "community", label: "Community" },
 ];
@@ -19,42 +18,51 @@ function Head({ title, desc, end }: { title: string; desc?: React.ReactNode; end
 }
 
 export default function Home() {
-  const snap = snapshot();
   const d = homeData();
   return (
     <div className="oa-body">
       <SideNav items={SECTIONS} />
       <main className="oa-main">
         <section className="oa-hero">
-          <h1>Compare AI models on every public benchmark</h1>
-          <p>{snap.benchmarks.length} benchmarks from Artificial Analysis, labs, researchers and the community, in one place. Every number links to where it was published.</p>
+          <h1>Open AI model rankings</h1>
+          <p>
+            {d.stats.benchmarks} benchmarks across {d.stats.models} models from Artificial Analysis, labs, independent researchers, and the community. Every score links to its source.
+          </p>
+          <div className="oa-hero-meta">
+            <span>{d.stats.results.toLocaleString("en-US")} results</span>
+            <span>Updated {date(d.stats.date)}</span>
+            <Link href="/models">Browse models</Link>
+            <Link href="/benchmarks">All benchmarks</Link>
+          </div>
         </section>
+
         <section id="intelligence" className="oa-section">
           <IndexSection data={d.index} />
         </section>
-        <section id="your-index-section" className="oa-section">
-          <Head title="Your index" desc="Mix the benchmarks you care about into one score." />
-          <BuildIndex scores={d.scores} />
-        </section>
-        <section id="capabilities" className="oa-section">
-          <Head title="Capabilities" desc="How well models do at each kind of task. Each index averages the best-covered benchmarks in its category, at most two per publisher." />
-          <Capabilities caps={d.caps} />
-        </section>
+
         <section id="cost" className="oa-section">
-          <Head title="Cost" desc="Measured cost to finish a task at API list prices, and the models nothing beats on price and score." />
-          <Cost cost={d.cost} />
+          <Head title="Cost and speed" desc="Measured cost and end-to-end time per Open Index task, plus output speed and latency." />
+          <CostSpeed cost={d.cost} time={d.time} speed={d.speed} latency={d.latency} />
         </section>
-        <section id="speed" className="oa-section">
-          <Head title="Speed" desc="Output speed and time to first token, measured by Artificial Analysis." />
-          <Speed speed={d.speed} latency={d.latency} />
+
+        <section id="capabilities" className="oa-section">
+          <Head title="Capabilities" desc="Each index averages the best-covered current benchmarks in its category, at most two per publisher." />
+          <Capabilities tabs={d.capTabs} initial={d.initialCap} />
         </section>
+
+        <section id="your-index-section" className="oa-section">
+          <Head title="Your index" desc="Pick benchmarks and weights to build your own score, saved locally and shareable by link." />
+          <BuildIndex initialScores={d.starterScores} />
+        </section>
+
         <section id="benchmarks" className="oa-section">
-          <Head title="Benchmarks" desc="Every benchmark, grouped by what it measures." end={<Link href="/benchmarks" className="oa-btn sm">Explore benchmarks</Link>} />
+          <Head title="Benchmarks" desc="Current public benchmarks grouped by what they measure." end={<Link href="/benchmarks" className="oa-btn sm">All {d.stats.benchmarks} benchmarks</Link>} />
           <Benchmarks data={d.benchmarks} />
         </section>
+
         <section id="community" className="oa-section">
-          <Head title="Community benchmarks" desc="Benchmarks people add with one pull request. They sit next to the published ones, with a badge." end={<Link href="/contribute" className="oa-btn sm">Add a benchmark</Link>} />
-          <Community data={d.benchmarks} />
+          <Head title="Community benchmarks" desc="Benchmarks contributed by pull request, sitting beside published evaluations." end={<Link href="/contribute" className="oa-btn sm">Add benchmark</Link>} />
+          <Community data={d.benchmarks.initial} />
         </section>
       </main>
     </div>

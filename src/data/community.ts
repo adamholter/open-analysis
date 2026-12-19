@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { EFFORT_ORDER, type Benchmark, type Effort, type Model, type Observation, type Snapshot, type Variant } from "./types";
+import { CATEGORY_IDS, normalizeCategory } from "./categories";
 import { EFFORT_WORDS, normalizeLabel } from "./normalize";
+
+const COMMUNITY_CATEGORIES: [string, ...string[]] = [CATEGORY_IDS[0], ...CATEGORY_IDS.slice(1), "economics", "instruction"];
 
 /** community/<id>/benchmark.json */
 export const CommunitySpec = z.object({
@@ -9,7 +12,7 @@ export const CommunitySpec = z.object({
   description: z.string().min(20).max(400),
   url: z.url(),
   maintainer: z.string().min(2),
-  category: z.enum(["coding", "agentic", "reasoning", "knowledge", "math", "long-context", "instruction", "creative", "safety", "economics", "other"]),
+  category: z.enum(COMMUNITY_CATEGORIES),
   unit: z.enum(["percent", "score", "elo", "usd", "seconds", "count"]),
   higherIsBetter: z.boolean(),
   /** Required for unit "score": the published scale's bounds. */
@@ -116,9 +119,10 @@ export function loadCommunity(base: Snapshot, inputs: CommunityInput[], observed
 
     snap.models = staged.models;
     snap.variants = staged.variants;
+    const cat = normalizeCategory(spec.category);
     const benchmark: Benchmark = {
       id: spec.id, name: spec.name, sourceId: `community/${spec.id}`, url: spec.url, description: spec.description,
-      unit: spec.unit, higherIsBetter: spec.higherIsBetter, category: spec.category, lastUpdated: spec.lastUpdated,
+      unit: spec.unit, higherIsBetter: spec.higherIsBetter, category: cat, categories: [cat], lastUpdated: spec.lastUpdated,
       maintainer: spec.maintainer, community: true, costNote: spec.costNote,
       ...(spec.scale ? { normalization: { kind: "linear" as const, ...spec.scale } } : {}),
     };

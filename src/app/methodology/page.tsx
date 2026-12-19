@@ -1,26 +1,25 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Toc } from "@/components/oa/Toc";
-import { OPEN_INDEX, benchmarkById, benchmarkRows, snapshot } from "@/lib/data";
+import { OPEN_INDEX, benchmarkById, benchmarkRows, publisherOf, snapshot } from "@/lib/data";
 import { REPO } from "@/lib/site";
 import { categoryLabel } from "@/lib/categories";
-import { capabilityIndexes, publisherOf } from "@/lib/views";
+import { capabilityIndexes } from "@/lib/views";
 
 export const metadata: Metadata = { title: "Methodology" };
 
 const SECTIONS = [
-  { id: "what", label: "What this is" },
+  { id: "what", label: "Overview" },
   { id: "index", label: "The Open Index" },
-  { id: "score", label: "How a score is made" },
+  { id: "score", label: "Scoring rules" },
   { id: "missing", label: "Missing results" },
   { id: "levels", label: "Reasoning levels" },
   { id: "capabilities", label: "Capability indexes" },
   { id: "your-index", label: "Your index" },
-  { id: "cost", label: "Cost per task" },
-  { id: "speed", label: "Speed" },
-  { id: "tasks", label: "Public and closed tasks" },
+  { id: "cost", label: "Cost and speed" },
+  { id: "tasks", label: "Test set visibility" },
   { id: "community", label: "Community benchmarks" },
-  { id: "sources", label: "Where the data comes from" },
+  { id: "sources", label: "Data pipeline" },
   { id: "limits", label: "Limits" },
 ];
 
@@ -32,64 +31,74 @@ export default function Methodology() {
     <div className="oa-body">
       <Toc items={SECTIONS} />
       <main className="oa-main">
-        <article className="oa-prose" style={{ paddingBottom: "45vh" }}>
-          <h1 style={{ fontSize: 34, color: "var(--ink)" }}>Methodology</h1>
-          <p>How every number on this site is made, and where it comes from. Data as of {snap.date}.</p>
+        <article className="oa-prose" style={{ paddingBottom: "40vh" }}>
+          <h1 style={{ fontSize: 32, color: "var(--ink)" }}>Methodology</h1>
+          <p>How every score, cost figure, and ranking on Open Analysis is computed. Data as of {snap.date}.</p>
 
-          <h2 id="what">What this is</h2>
-          <p>Open Analysis puts the public benchmarks for AI models in one place: Artificial Analysis, labs, independent researchers, and benchmarks the community adds by pull request. It ranks models on a fixed, open index, and lets you mix your own. Every result links to the page it was published on.</p>
+          <h2 id="what">Overview</h2>
+          <p>Open Analysis collects public AI benchmarks from Artificial Analysis, labs, independent researchers, and community pull requests. It publishes one fixed, inspectable composite (the Open Index) alongside per-capability indexes and an interactive custom blender. Every score links to its publisher.</p>
 
           <h2 id="index">The Open Index</h2>
-          <p>The {OPEN_INDEX.name} (v{OPEN_INDEX.version}) is a weighted average of {OPEN_INDEX.benchmarks.length} independent benchmarks. The list and weights live in <a href={`${REPO}/blob/main/open-index.json`}><code>open-index.json</code></a>; changing them takes a pull request.</p>
+          <p>The {OPEN_INDEX.name} (v{OPEN_INDEX.version}) is an equal-weight average of {OPEN_INDEX.benchmarks.length} current benchmarks from independent publishers. The specification lives in <a href={`${REPO}/blob/main/open-index.json`}><code>open-index.json</code></a> and changes only by pull request.</p>
           <div className="oa-scroll">
             <table className="oa-table">
               <thead><tr><th>Benchmark</th><th>Publisher</th><th>Category</th><th className="num">Weight</th><th className="num">Models</th></tr></thead>
-              <tbody>{OPEN_INDEX.benchmarks.map((x) => { const b = benchmarkById(x.id); return (
-                <tr key={x.id}><td>{b ? <Link href={`/benchmarks/${x.id}`}>{b.name}</Link> : x.id}</td><td>{b ? publisherOf(b) : "–"}</td><td>{b ? categoryLabel(b.category) : "–"}</td><td className="num">{Math.round((100 * x.weight) / total)}%</td><td className="num">{benchmarkRows(x.id).length}</td></tr>); })}</tbody>
+              <tbody>
+                {OPEN_INDEX.benchmarks.map((x) => {
+                  const b = benchmarkById(x.id);
+                  return (
+                    <tr key={x.id}>
+                      <td>{b ? <Link href={`/benchmarks/${x.id}`}>{b.name}</Link> : x.id}</td>
+                      <td>{b ? publisherOf(b) : "–"}</td>
+                      <td>{b ? categoryLabel(b.category) : "–"}</td>
+                      <td className="num">{Math.round((100 * x.weight) / total)}%</td>
+                      <td className="num">{benchmarkRows(x.id).length}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
             </table>
           </div>
 
-          <h2 id="score">How a score is made</h2>
+          <h2 id="score">Scoring rules</h2>
           <ol>
-            <li><b>The ranked unit is a model at one reasoning level.</b> Charts show each model at its best level by default; the model picker can show every level.</li>
-            <li><b>Scores are used as published.</b> Percentages stay percentages. Elo ratings become a win rate against the median model. Nothing is stretched so the leader reads 100.</li>
-            <li><b>Coverage floor.</b> A model is ranked only when measured results cover at least {OPEN_INDEX.strictness}% of the index weight.</li>
-            <li><b>Recent models.</b> Charts start with models released in the last three months. The picker&apos;s Released filter widens that to six months or a year. Scores don&apos;t change with the filter.</li>
+            <li><b>Variant identity.</b> The ranked unit is a model at a specific reasoning effort. Charts show each model at its highest-scoring allowed level unless you switch the picker to All levels.</li>
+            <li><b>Published scales.</b> Percentages remain percentages. Elo ratings convert to win rates against the median model. Scores are never rescaled so the leader reads 100.</li>
+            <li><b>Coverage floor.</b> A model enters the Open Index only when measured results cover at least {OPEN_INDEX.strictness}% of the index weight.</li>
+            <li><b>Release window.</b> Charts default to models released within 3 months. Widening the window to 6 or 12 months in the picker adds older models without changing scores.</li>
           </ol>
 
           <h2 id="missing">Missing results</h2>
-          <p>Few models have a result on every index benchmark. Today the engine fills a missing result from the same model at another reasoning level, calibrated on benchmarks where both were measured, and otherwise from models released around the same time. Filled values never count toward the coverage floor.</p>
-          <p>Hover a bar to see how many of the {OPEN_INDEX.benchmarks.length} index results are measured. The model picker&apos;s <b>Coverage</b> filter hides models with fewer measured results than you choose. We are reviewing which benchmarks belong in the index so that most models are fully measured and nothing needs filling.</p>
+          <p>When a qualifying model lacks a single benchmark, the engine estimates that cell from the same model at another reasoning effort (calibrated on benchmarks where both efforts ran) or from peer models released around the same date. Estimated cells never count toward the {OPEN_INDEX.strictness}% coverage floor.</p>
+          <p>Columns with partial coverage show a small fraction (such as <code>9/10</code>) above the bar. Use the Coverage filter in the model picker to require full 10/10 measurement.</p>
 
           <h2 id="levels">Reasoning levels</h2>
-          <p>Many models can think longer before they answer: none, minimal, low, medium, high, xhigh and max. Each level is measured separately. Under every bar, the second line names the level. The picker&apos;s <b>Levels allowed</b> filter decides which levels count on every chart (no reasoning is off by default), and <b>Reasoning levels</b> switches between one bar per model and one bar per level.</p>
+          <p>Models with configurable thinking budgets (none, minimal, low, medium, high, xhigh, max) are measured per effort level. No reasoning is excluded by default on the charts; toggle individual levels in the model picker.</p>
 
           <h2 id="capabilities">Capability indexes</h2>
-          <p>Each capability index averages the best-covered benchmarks in one category, at most two per publisher, with the same rules as the Open Index. Today there are {caps.length}: {caps.map((c) => c.name.replace(/ Index$/, "")).join(", ")}.</p>
+          <p>Each capability index averages up to 6 best-covered current primary benchmarks in that category, capped at 2 per publisher. Current categories ({caps.length}): {caps.map((c) => c.name.replace(/ Index$/, "")).join(", ")}.</p>
 
           <h2 id="your-index">Your index</h2>
-          <p>On the overview you can pick benchmarks and weights. Percentages count as they are; other units are scaled from the worst to the best model with a result. A model is averaged over the picked benchmarks it has results on, and the tooltip says how many. Your picks stay in your browser; Share copies a link that opens them.</p>
+          <p>Build your own weighted mix on the overview page. Percent benchmarks stay on 0-100; other units normalize between the worst and best model. Picks stay in your browser and export via a shareable URL.</p>
 
-          <h2 id="cost">Cost per task</h2>
-          <p>Cost per task is the measured cost to run one Open Index task at API list prices (Artificial Analysis), not the price per token. A model that thinks a lot can cost more per task even with a lower token price. Benchmark pages show the cost each publisher reports for its own runs. Pricing by subscription plans is planned for later.</p>
+          <h2 id="cost">Cost and speed</h2>
+          <p>Cost per task is the measured dollar cost to run an Open Index task, not the price per million tokens. A reasoning model with cheaper tokens can cost more per task if it spends 10x more output tokens thinking. Switch between API list prices and effective subscription plan cost (from Priors&apos; measured plan usage) directly above the cost charts.</p>
+          <p>Time per task measures end-to-end duration including thinking time. Output speed (tokens per second) and time to first token come from Artificial Analysis.</p>
 
-          <h2 id="speed">Speed</h2>
-          <p>Output speed (tokens per second) and time to first token come from Artificial Analysis, measured on each lab&apos;s own API. Time to first token includes thinking time for reasoning models.</p>
-
-          <h2 id="tasks">Public and closed tasks</h2>
-          <p>Some benchmarks publish their questions; others keep the scored set private so it can&apos;t leak into training data. The picker&apos;s <b>Tasks</b> filter and the lock icon use <a href={`${REPO}/blob/main/config/task-access.json`}><code>config/task-access.json</code></a>. Benchmarks not listed there show only under All.</p>
+          <h2 id="tasks">Test set visibility</h2>
+          <p>Benchmarks are labeled Public (scored tasks and graders are published), Partial (some scored tasks are held back), or Private (scored set is unreleased or live blind votes), verified against each publisher&apos;s documentation in Priors&apos; benchmark facts database.</p>
 
           <h2 id="community">Community benchmarks</h2>
-          <p>Anyone can add a benchmark with one pull request: a short description and a CSV of results. A check validates model names, levels and values on every pull request, and a maintainer merges it. Community benchmarks carry a badge. Joining the Open Index is a separate pull request. <Link href="/contribute">How to add one</Link>.</p>
+          <p>Anyone can add a benchmark with one pull request containing <code>benchmark.json</code> and <code>results.csv</code>. Automated CI validates model names, reasoning levels, and score ranges. <Link href="/contribute">Submit a benchmark</Link>.</p>
 
-          <h2 id="sources">Where the data comes from</h2>
-          <p>Public benchmarks are collected by the open-source scrapers in <a href="https://github.com/adamholter/priors">Priors</a>, which run every two hours. Open Analysis takes that snapshot and adds every benchmark in <code>community/</code>. The ranking engine is shared with Priors.</p>
+          <h2 id="sources">Data pipeline</h2>
+          <p>Public benchmarks come from the open-source scrapers in <a href="https://github.com/adamholter/priors">Priors</a>, which run every two hours. Open Analysis merges <code>community/</code> benchmarks on top and runs Priors&apos; columnar ranking engine.</p>
 
           <h2 id="limits">Limits</h2>
           <ul>
-            <li>Publishers run models with different harnesses, prompts and dates; a result is only as comparable as its source says.</li>
-            <li>Model names are matched across sources by an alias list; a wrong match is a bug, please report it.</li>
-            <li>A benchmark with few models can move a capability index a lot.</li>
+            <li>Publishers run models with different harnesses, prompts, and sampling dates.</li>
+            <li>Cross-source model names rely on canonical aliases; report mismatches on GitHub.</li>
+            <li>A benchmark with few models can shift a capability average disproportionately.</li>
           </ul>
         </article>
       </main>

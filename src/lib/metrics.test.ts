@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RankedVariant } from "@/engine";
 import type { Snapshot } from "@/data/types";
-import { costChart, formatComputed, formulaChart, formulaInputs, metricPanels, pickPoints, type MetricChart } from "./metrics";
+import { costChart, formulaChart, formulaInputs, metricPanels, pickPoints, type MetricChart } from "./metrics";
 
 const rv = (model: string, variant: string, score: number, metric?: number) =>
   ({ model: { id: model, name: model, labId: "lab" }, variant: { id: variant, effort: variant.split("@")[1] ?? "default" }, score, metric }) as unknown as RankedVariant;
@@ -67,9 +67,6 @@ describe("custom formulas", () => {
   it("reports formula errors and empty results", () => {
     expect(formulaChart(base, "score / nope", "higher", formulaInputs(snapshot, rows), rows)).toMatchObject({ error: expect.stringContaining("Unknown variable") });
     expect(build("score / (cost - cost)").count).toBe(0);
-  });
-  it("formats computed values of any size", () => {
-    expect([0, 0.00001234, 0.0123, 1.5, 12.345, 403.2, 1234, 5_600_000, -42.5, 2e16].map(formatComputed)).toEqual(["0", "1.2e-5", "0.0123", "1.5", "12.3", "403", "1.23k", "5.6M", "-42.5", "2e16"]);
   });
 });
 

@@ -1,6 +1,16 @@
+import { publishedSI } from "../data/singularity";
+import { planResetBoosts, resetBoostFor } from "../data/plan-resets";
 import { effectiveBasis, subscriptionPrices, type CostBasis, type SubscriptionPrice } from "../data/subscription";
-import { taskMetricData, taskMetricDescription, type TaskMetricSource } from "../data/task-metrics";
-import type { Benchmark, FocusId, Model, Observation, Snapshot, Variant } from "../data/types";
+import { supersededModelIds } from "./superseded";
+import { fillModels, qualifyingModelIds } from "../lib/chart-focus";
+import { progressEstimates, type ScoreEstimate } from "./progress-estimate";
+import { costSourceOf, taskMetricData, taskMetricDescription, timeSourceOf, type TaskMetricSource } from "../data/task-metrics";
+import type { Benchmark, FocusId, Model, Observation, Snapshot, SpeedTierId, Variant } from "../data/types";
+import { columnsOf, DEFAULT_RANK, effortLocked, ROW_FLAGS, type Columns, type EstimationRoute } from "../data/columns";
+import { AA_V5_WEIGHTS, aaComponentWeights } from "../data/aa-index";
+import { methodScorer, type MethodScore, type ScoringFit, type ScoringMethod } from "./scoring";
+
+export { barShare, EPOCH_ECI, isScoringMethod, scoreBarBase, scoringLabel, scoringNote, type MethodScore, type ScoringFit, type ScoringMethod } from "./scoring";
 
 /* ------------------------------------------------------------------ */
 /* Config                                                              */
@@ -24,9 +34,27 @@ export interface IndexConfig {
   optional?: string[];
   rankingVariants?: "all" | "best";
   paretoVariants?: "all" | "best";
+  /** Reasoning efforts the cost, time and speed charts show; unset shows every effort except `none`. Models without effort levels always show. */
+  efforts?: string[];
+  /** Efforts the ranking list shows; unset shows them all. */
+  rankingEfforts?: string[];
+  /** The ranking list also shows each row's cost per task and time per task. Off unless chosen. */
+  taskColumns?: boolean;
+  /** Speed tiers the cost, time and speed charts show (`standard`, `flex`, `fast`, `ultrafast`); unset is standard only. A model without a picked tier stays at standard. */
+  speedTiers?: string[];
   costSource?: TaskMetricSource;
   /** Price cost per task at API list prices (default) or at the lab's subscription plan. */
   costBasis?: CostBasis;
+  /** `true`: plans are cheaper by what limit resets gave their subscribers in the last 30 days. Off by default: the plan is priced as measured. Only matters on the subscription basis. (`false` is what older saved configs carry: the same as unset.) */
+  planResets?: boolean;
+  /** Claude Fable 5.2 reset grants the visitor holds (1 to 3, by paid tenure), counted when resets are. Unset: 1, the number every eligible account got. */
+  fableResets?: number;
+  /** `false`: a model free today is priced on its paid plans, or API price with none. Unset counts free tiers. Only matters on the subscription basis. */
+  freeTiers?: boolean | "limited";
+  /** Which reading of a model's plan rate to use where there are two (Fable 5.2: unset is the shared weekly limit, "own" counts only the Fable a plan can buy). Only matters on the subscription basis. */
+  planReading?: string;
+  /** Subscription basis: the plan to price each lab's models at (lab id → plan name, from the source's plan list). A lab not named, or a model without that plan, uses its median plan. */
+  subscriptionPlans?: Record<string, string>;
   timeSource?: TaskMetricSource;
   /** Optional filters */
   labs?: string[]; // include only these labIds
@@ -38,6 +66,12 @@ export interface IndexConfig {
   highlight?: string[];
   /** Onboarding focus preset that produced this index; ranking ignores it. */
   focus?: FocusId;
+  /**
+   * What the score is. Unset: the weighted average of the mix's scores. "irt": the model's ability under an item response
+   * fit, shown as the index score it is expected to average (0 to 100). "eci": an ECI-style capability on Epoch's open-ended
+   * scale. See ./scoring.ts. The same models are ranked either way.
+   */
+  scoring?: ScoringMethod;
 }
 
 export const DEFAULT_CUTOFF = 5;
@@ -59,10 +93,27 @@ export function chartVariantMode(config: IndexConfig, chart: "ranking" | "pareto
   return chart === "ranking" ? config.rankingVariants ?? "best" : config.paretoVariants ?? "all";
 }
 
+/** The efforts an index shows on its metric charts when it names none: `none` is off. */
+export const EFFORT_CHOICES = ["none", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
+export const DEFAULT_EFFORTS: string[] = EFFORT_CHOICES.filter((e) => e !== "none");
+
+/** Ranked variants limited to the chosen efforts. `minimal` counts as `low`; a variant with no effort levels (`default`) always stays. */
+export function filterEfforts<T extends { variant: { effort: string } }>(ranked: T[], efforts?: string[], unset: readonly string[] = DEFAULT_EFFORTS): T[] {
+  const on = new Set(efforts ?? unset);
+  return ranked.filter(({ variant: { effort } }) => effort === "default" || on.has(effort === "minimal" ? "low" : effort));
+}
+
+/** The ranking list: the efforts the index shows there (unset: all, since a model's best effort may be `none`), then best or all per model. */
+export function rankingRows(ranked: RankedVariant[], config: IndexConfig): RankedVariant[] {
+  return selectVariants(filterEfforts(ranked, config.rankingEfforts, EFFORT_CHOICES), chartVariantMode(config, "ranking"));
+}
+
 export function selectVariants(ranked: RankedVariant[], mode: "all" | "best"): RankedVariant[] {
   const seen = new Set<string>();
+  // A model ranks on what was run: its author's estimates lead only when there is nothing else.
+  const ran = mode === "best" && ranked.some((r) => r.authorEstimate) ? new Set(ranked.flatMap((r) => r.authorEstimate ? [] : [r.model.id])) : undefined;
   const out = ranked.filter((r) => {
-    if (mode === "best" && seen.has(r.model.id)) return false;
+    if (mode === "best" && (seen.has(r.model.id) || (r.authorEstimate && ran?.has(r.model.id)))) return false;
     seen.add(r.model.id);
     return true;
   }).map((r, i) => ({ ...r, rank: i + 1, onFrontier: false }));
@@ -80,11 +131,16 @@ export function defaultReleasedAfter(from?: string): string {
   return d.toISOString().slice(0, 10);
 }
 
-export function defaultConfig(_snapshot: Snapshot, id = "general", name = "General frontier"): IndexConfig {
+/**
+ * The index every visitor starts with: Artificial Analysis' Intelligence Index evaluations at AA's weights (the newest
+ * version in the snapshot, else v5.0's), since AA runs every new model on all of them. Unlike the Artificial Analysis
+ * preset it keeps the usual coverage floor and peer estimates, so a model missing one evaluation is still ranked.
+ */
+export function defaultConfig(snapshot: Snapshot, id = "general", name = "General frontier"): IndexConfig {
   return {
     id, name,
-    weights: { "deepswe-1.1": 43, "terminalbench-4": 54, "arc-agi-3": 9, "simplebench": 38, "bsbench-v2": 12, "aa-humanitys-last-exam": 37, "aa-omniscience": 24, "frontiermath-tier-4-v2": 42 },
-    required: [], optional: ["deepswe-1.1"], strictness: 50, cutoff: DEFAULT_CUTOFF,
+    weights: (snapshot?.benchmarks && aaComponentWeights(snapshot)) || { ...AA_V5_WEIGHTS },
+    required: [], strictness: 50, cutoff: DEFAULT_CUTOFF,
     estimateMissing: true, variants: "best",
   };
 }
@@ -107,7 +163,13 @@ export interface BenchValue {
   substituted?: boolean;
   effortFactor?: number;
   evidence?: string[];
+  /** peer estimates only: typical range, in the same units as `value` */
+  estimateRange?: [number, number];
+  /** peer estimates only: the models whose scores produced it, heaviest first */
+  donors?: PeerDonor[];
 }
+
+export interface PeerDonor { variantId: string; value: number; weight: number }
 
 export interface RankedVariant {
   variant: Variant;
@@ -128,6 +190,29 @@ export interface RankedVariant {
   speed?: number;
   onFrontier: boolean;
   rank: number;
+  /** Not ranked: the index could not score this model, so its score is estimated (see `progressEstimates`). */
+  scoreEstimate?: ScoreEstimate;
+  /** A published per-model index scored at this effort by Priors (`scripts/scrape/si-efforts.ts`): the benchmarks it rests on and its 90% range. */
+  effortFit?: { pairs: number; range?: [number, number] };
+  /** On one benchmark alone: its author estimated this score rather than running it (the row's note says so). */
+  authorEstimate?: true;
+  /** The score is Singularity Index's own, on the ECI scale: bars start at 100, as they do for the ECI-style method. */
+  eciScale?: boolean;
+  /** Set when `score` comes from a scoring method other than the weighted average (`IndexConfig.scoring`): its interval, and the average it replaced. */
+  method?: MethodScore;
+  /** A chart row for this model on a speed tier (`src/data/speed-tiers.ts`), not a row the index ranked. */
+  speedTier?: AppliedSpeedTier;
+}
+
+export interface AppliedSpeedTier {
+  id: SpeedTierId; name: string;
+  /** The row this one was made from. */
+  baseVariantId: string;
+  priceMultiple: number; speedMultiple?: number; speedSource?: string; errorRate?: number;
+  /** On subscription pricing: this tier is billed at API rates, because no plan covers it. */
+  apiRates?: boolean;
+  /** On subscription pricing: how fast it spends the plan's allowance, and the plan it is priced on. */
+  usageMultiple?: number; plan?: string;
 }
 
 export interface IndexResult {
@@ -139,115 +224,94 @@ export interface IndexResult {
   excluded: { variant: Variant; model: Model; missing: string[]; reason: "required" | "coverage"; measuredShare: number }[];
   /** modelIds that pass every filter except the user's model visibility picks (for the model picker) */
   candidateModelIds: string[];
+  /** Model ids omitted by this default view. An explicit selection overrides it. */
+  autoHidden: string[];
+  /** Models left out for coverage, with a score estimated from AA's Progress Index: the release-date chart draws them, nothing ranks them. A default view drops superseded ones as it does for `ranked`. */
+  estimated: RankedVariant[];
+  /** The cost and time sources this view reads: the chosen ones, else the defaults fitted to these rows (`costSourceOf`, `timeSourceOf`). */
+  costSource: TaskMetricSource;
+  timeSource: TaskMetricSource;
+  /** The curves behind the scores, when the index uses a scoring method other than the weighted average. */
+  fit?: ScoringFit;
 }
 
 /* ------------------------------------------------------------------ */
 /* Engine                                                              */
 /* ------------------------------------------------------------------ */
 
-type ObsIndex = Map<string, Map<string, Observation>>; // benchmarkId -> variantId -> obs
-
-function indexObservations(snapshot: Snapshot): ObsIndex {
-  const idx: ObsIndex = new Map();
-  for (const o of snapshot.observations) {
-    let m = idx.get(o.benchmarkId);
-    if (!m) idx.set(o.benchmarkId, (m = new Map()));
-    // prefer rows without harness (source's canonical) or first seen
-    if (!m.has(o.variantId)) m.set(o.variantId, o);
-  }
-  for (const estimate of snapshot.estimates ?? []) {
-    let m = idx.get(estimate.benchmarkId);
-    if (!m) idx.set(estimate.benchmarkId, (m = new Map()));
-    if (!m.has(estimate.variantId)) m.set(estimate.variantId, {
-      benchmarkId: estimate.benchmarkId, variantId: estimate.variantId, value: estimate.value,
-      observedAt: "", sourceUrl: estimate.sourceUrl ?? "", sourceModelId: estimate.sourceVariantId, details: { priorsEstimate: estimate },
-    });
-  }
-  return idx;
-}
-
-function inferredObservation(o: Observation) {
+export function inferredObservation(o: Observation) {
   return Boolean(o.details?.priorsEstimate || (o.details?.realIndex as { effortAttribution?: string } | undefined)?.effortAttribution === "assumed-top");
 }
 
-/** Resolve a logical benchmark value through fallback chains. */
-function lookup(idx: ObsIndex, benches: Map<string, Benchmark>, benchmarkId: string, variantId: string, depth = 0, allowEstimated = true, allowCrossEffort = true): { obs: Observation; from: string; value?: number; estimated?: boolean; evidence?: string[] } | undefined {
-  const o = idx.get(benchmarkId)?.get(variantId);
-  const explicitEstimate = o?.details?.priorsEstimate as { sourceBenchmarkId?: string; estimateKind?: string; evidence?: string[] } | undefined;
-  const assumedTop = (o?.details?.realIndex as { effortAttribution?: string } | undefined)?.effortAttribution === "assumed-top";
-  if (o && (!(explicitEstimate || assumedTop) || allowEstimated) && (allowCrossEffort || !["cross-effort", "performance"].includes(explicitEstimate?.estimateKind ?? ""))) return {
-    obs: o, from: explicitEstimate?.sourceBenchmarkId ?? benchmarkId,
-    estimated: Boolean(explicitEstimate || assumedTop), evidence: explicitEstimate?.evidence ?? (assumedTop ? ["Real Index Top-effort assumption; native effort not published"] : undefined),
-  };
-  const b = benches.get(benchmarkId);
-  if (b?.versionPolicy?.kind === "fallback" && depth < 4) {
-    const version = lookup(idx, benches, b.versionPolicy.fallbackTo, variantId, depth + 1, allowEstimated, allowCrossEffort);
-    if (version) return version;
+// Plain locals: the loops below read these millions of times, and tsx (the scrape, the library) turns an import into a getter.
+const { ROW_ASSUMED_TOP, ROW_CROSS_EFFORT, ROW_EFFORT_FIT, ROW_INFERRED, ROW_NOTE_ESTIMATED, ROW_PERFORMANCE } = ROW_FLAGS;
+const ROW_EFFORT = ROW_CROSS_EFFORT | ROW_EFFORT_FIT;
+// Where the last lookup landed: the benchmark holding the row, whose variant it is, and the conversion if it took one.
+let foundBench = 0, foundVariant = 0, foundValue = 0, foundRoute: EstimationRoute | undefined;
+
+/** Resolve a logical benchmark value through fallback chains: the row, or -1. */
+function lookup(c: Columns, b: number, v: number, depth = 0, allowEstimated = true, allowCrossEffort = true): number {
+  const r = c.at[v * c.nb + b];
+  if (r >= 0) {
+    const f = c.flags[r];
+    if ((!(f & ROW_INFERRED) || allowEstimated) && (allowCrossEffort || !(f & (ROW_CROSS_EFFORT | ROW_PERFORMANCE)))) { foundBench = b; foundRoute = undefined; return r; }
   }
-  if (allowEstimated && depth < 4) {
-    for (const route of b?.estimationRoutes ?? []) {
-      const source = idx.get(route.sourceId)?.get(variantId);
-      const factor = route.variantFactors?.[variantId] ?? route.factor;
-      if (!source || inferredObservation(source) || !Number.isFinite(factor) || factor < 0) continue;
-      return {
-        obs: source, from: route.sourceId, value: clamp(source.value * factor, 0, 100), estimated: true,
-        evidence: [route.evidenceId, ...(route.variantFactors?.[variantId] == null ? [] : ["Release-specific paired calibration"]), ...(route.pairedCount == null ? [] : [`${route.pairedCount} paired configurations`])],
-      };
-    }
+  if (depth >= 4) return -1;
+  const fallback = c.fallback[b];
+  if (fallback >= 0) {
+    const version = lookup(c, fallback, v, depth + 1, allowEstimated, allowCrossEffort);
+    if (version >= 0) return version;
   }
-  return undefined;
+  const routes = allowEstimated ? c.routes[b] : undefined;
+  if (routes) for (const route of routes) {
+    const source = c.at[v * c.nb + route.source], factor = route.variantFactors?.[c.variantIds[v]] ?? route.factor;
+    if (source < 0 || c.flags[source] & ROW_INFERRED || !Number.isFinite(factor) || factor < 0) continue;
+    foundBench = route.source; foundRoute = route; foundValue = clamp(c.value[source] * factor, 0, 100);
+    return source;
+  }
+  return -1;
 }
 
-function lookupEffort(idx: ObsIndex, benches: Map<string, Benchmark>, benchmarkId: string, variant: Variant, strictEffort: boolean, allowEstimated: boolean) {
-  const exact = lookup(idx, benches, benchmarkId, variant.id, 0, allowEstimated, !strictEffort);
-  if (exact || strictEffort) return exact;
-  const order = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "default"];
-  const target = order.indexOf(variant.effort);
-  const visited = new Set<string>();
-  let id: string | undefined = benchmarkId;
-  while (id && !visited.has(id)) {
-    visited.add(id);
-    const candidates = [...(idx.get(id)?.values() ?? [])].filter((o) => !inferredObservation(o) && o.variantId.startsWith(`${variant.modelId}@`) && o.variantId.split("~")[1] === variant.id.split("~")[1]);
-    candidates.sort((a, b) => {
-      const ai = order.indexOf(a.variantId.split("@")[1].split("~")[0]), bi = order.indexOf(b.variantId.split("@")[1].split("~")[0]);
-      return Math.abs(ai - target) - Math.abs(bi - target) || ai - bi || a.variantId.localeCompare(b.variantId);
-    });
-    if (candidates.length) return { obs: candidates[0], from: id };
-    const policy: Benchmark["versionPolicy"] = benches.get(id)?.versionPolicy;
-    id = policy?.kind === "fallback" ? policy.fallbackTo : undefined;
+function lookupEffort(c: Columns, b: number, v: number, target: number, siblings: number, strictEffort: boolean, allowEstimated: boolean): number {
+  foundVariant = v;
+  const exact = lookup(c, b, v, 0, allowEstimated, !strictEffort);
+  if (exact >= 0 || strictEffort || siblings < 0) return exact;
+  const members = c.siblings[siblings];
+  // Bounded by the benchmark count, which also ends a chain that loops.
+  for (let id = b, steps = 0; id >= 0 && steps <= c.nb; id = c.fallback[id], steps++) {
+    let best = -1, bestVariant = -1, bestRank = 0;
+    for (let i = 0; i < members.length; i++) {
+      const u = members[i], r = c.at[u * c.nb + id];
+      if (r < 0 || c.flags[r] & ROW_INFERRED) continue;
+      const rank = c.idRank[u];
+      if (best < 0 || (Math.abs(rank - target) - Math.abs(bestRank - target) || rank - bestRank || c.variantIds[u].localeCompare(c.variantIds[bestVariant])) < 0) { best = r; bestVariant = u; bestRank = rank; }
+    }
+    if (best >= 0) { foundBench = id; foundRoute = undefined; foundVariant = bestVariant; return best; }
   }
-  return undefined;
+  return -1;
 }
 
-function effortAdjustment(idx: ObsIndex, benches: Map<string, Benchmark>, normalize: Map<string, (v: number) => number>, targetBenchmark: string, target: Variant, source: Observation, strictness: number) {
-  const order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-  const from = order.indexOf(source.variantId.split("@")[1].split("~")[0]), to = order.indexOf(target.effort);
-  if (from < 0 || to < 0 || strictness === 100 || (strictness >= 85 && Math.abs(from - to) > 1)) return undefined;
-  const related = new Set([targetBenchmark, source.benchmarkId]);
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const b of benches.values()) {
-      const link = b.versionPolicy?.kind === "fallback" ? b.versionPolicy.fallbackTo : b.versionPolicy?.supersedes;
-      if (link && (related.has(b.id) || related.has(link)) && (!related.has(b.id) || !related.has(link))) {
-        related.add(b.id); related.add(link); changed = true;
-      }
-    }
+function measuredNormalizer(c: Columns, b: number) {
+  let norm = c.measured[b];
+  if (!norm) {
+    const values: number[] = [];
+    for (let v = 0, slot = b; v < c.nv; v++, slot += c.nb) if (c.at[slot] >= 0) values.push(c.value[c.at[slot]]);
+    norm = c.measured[b] = makeNormalizer(c.bench[b]!, values);
   }
-  const comparisons: { id: string; numerator: number; denominator: number }[] = [];
-  for (const b of benches.values()) {
-    if (related.has(b.id) || b.proxy || ["cost", "speed", "composite"].includes(b.category)) continue;
-    const a = idx.get(b.id)?.get(target.id), donor = idx.get(b.id)?.get(source.variantId);
-    if (!a || !donor || inferredObservation(a) || inferredObservation(donor) || a.harness !== donor.harness || /estimated/i.test(`${a.note ?? ""} ${donor.note ?? ""}`)) continue;
-    const denominator = normalize.get(b.id)!(donor.value), numerator = normalize.get(b.id)!(a.value);
-    if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator < 5) continue;
-    comparisons.push({ id: b.id, numerator, denominator });
-  }
-  const minimum = strictness >= 95 ? 3 : strictness >= 75 ? 2 : 1;
-  if (comparisons.length < minimum) return undefined;
-  comparisons.sort((a, b) => a.id.localeCompare(b.id));
-  // Ratio of means over paired, directly measured benchmarks. Each benchmark counts once.
-  const factor = comparisons.reduce((sum, c) => sum + c.numerator, 0) / comparisons.reduce((sum, c) => sum + c.denominator, 0);
-  return { effortFactor: factor, evidence: comparisons.map((c) => c.id) };
+  return norm;
+}
+
+/** Paired benchmarks it takes for an effort ratio to count for half its measured size. */
+export const EFFORT_PRIOR_PAIRS = 2;
+/**
+ * A ratio from one or two paired benchmarks is mostly that benchmark's quirk: BullshitBench v2 scores Qwen 3.8 27B at 79
+ * with no reasoning and 29 at max, and that ×2.7 once lifted its no-reasoning Arena WebDev estimate to 100. So the ratio
+ * is capped at 4× either way and pulled toward 1 in log space by n / (n + EFFORT_PRIOR_PAIRS). Evidence that less effort
+ * scores above more (`step` < 0: estimating a lower effort than the source), or more below less, gives no estimate.
+ */
+export function shrinkEffortFactor(ratio: number, pairs: number, step: number): number | undefined {
+  if ((step < 0 && ratio > 1) || (step > 0 && ratio < 1)) return undefined;
+  return Math.exp(Math.log(clamp(ratio, 0.25, 4)) * pairs / (pairs + EFFORT_PRIOR_PAIRS));
 }
 
 /** Published fixed scales for benchmarks whose snapshots predate a `normalization` field. */
@@ -288,101 +352,79 @@ export const subscriptionShare = (ratio: number) => `${(ratio * 100).toFixed(rat
 
 export const SPEED_BENCHMARK = "aa-output-speed";
 
-export function computeIndex(snapshot: Snapshot, config: IndexConfig): IndexResult {
-  const benches = new Map(snapshot.benchmarks.map((b) => [b.id, b]));
-  const models = new Map(snapshot.models.map((m) => [m.id, m]));
-  const idx = indexObservations(snapshot);
-  const costData = taskMetricData(snapshot, config.costSource ?? "aa", "cost");
-  const plans = effectiveBasis(config.costBasis) === "subscription" ? subscriptionPrices(snapshot) : undefined;
+/** Pages that show an index pass `PAGE_VIEW` so an uncurated one leaves out superseded model versions; internal callers see every model. */
+export interface ViewOptions {
+  defaultView?: boolean;
+  /** Peer estimation method. Default blends the mix match with a full-panel ratio match; "mix" is the original, kept for backtests. */
+  peerMethod?: "blend" | "mix";
+  /** Price cost per task from this benchmark's own measured cost (its observations' `costUsd`) instead of the index's task-metric source. A benchmark's page sets it; it is not part of a stored index. */
+  costBenchmark?: string;
+  /** Match the cost chart's default model selection on the data page. */
+  costFocus?: boolean;
+}
+export const PAGE_VIEW: ViewOptions = { defaultView: true };
+export const DATA_PAGE_VIEW: ViewOptions = { defaultView: true, costFocus: true };
 
-  const used = Object.entries(config.weights).filter(([id, w]) => w > 0 && benches.has(id));
-  const total = used.reduce((a, [, w]) => a + w, 0);
-  if (!used.length || total <= 0) return { config, benchmarks: [], ranked: [], excluded: [], candidateModelIds: [] };
-  const strictness = strictnessOf(config);
-  const shares = used.map(([id, w]) => ({ benchmark: benches.get(id)!, share: (w / total) * 100, required: isBenchmarkRequired(config, id) }));
-  const normalizeMeasured = new Map(snapshot.benchmarks.map((b) => [b.id, makeNormalizer(b, [...(idx.get(b.id)?.values() ?? [])].map((o) => o.value))]));
+function defaultHidden(rows: RankedVariant[], config: IndexConfig, costFocus: boolean, keep: string[]): Set<string> {
+  const superseded = supersededModelIds(rows, keep);
+  if (costFocus) {
+    // Use the selected source plus known free tiers. An effort qualifies the entire model.
+    const current = rows.filter((r) => !superseded.has(r.model.id));
+    const priced = filterEfforts(current, config.efforts).flatMap((r) => r.costUsd != null && r.costUsd >= 0 ? [{ r, x: r.costUsd }] : []);
+    if (priced.length) {
+      // A high score belongs on the leaderboard whether or not anyone has priced the model.
+      const shown = fillModels(qualifyingModelIds(priced, "lower", keep), current);
+      return new Set(rows.map((r) => r.model.id).filter((id) => !shown.has(id)));
+    }
+  }
+  // An index with no comparable costs can still show a ranking.
+  return superseded;
+}
 
-  // pool: llm variants with at least one used benchmark value, passing filters
-  const after = config.releasedAfter === undefined ? defaultReleasedAfter(snapshot.date) : config.releasedAfter;
-  const candidates = snapshot.variants.filter((v) => {
-    const m = models.get(v.modelId);
-    if (!m || m.kind !== "llm") return false;
-    if (config.labs?.length && !config.labs.includes(m.labId)) return false;
-    if (after && m.releaseDate && m.releaseDate < after) return false;
-    return shares.some((s) => lookup(idx, benches, s.benchmark.id, v.id));
+export function computeIndex(snapshot: Snapshot, config: IndexConfig, view: ViewOptions = {}): IndexResult {
+  const c = columnsOf(snapshot);
+  const shares = sharesOf(c, config);
+  if (!shares.length) return { config, benchmarks: [], ranked: [], excluded: [], candidateModelIds: [], autoHidden: [], estimated: [], costSource: costSourceOf(snapshot, config.costSource), timeSource: timeSourceOf(snapshot, config.timeSource) };
+  const regular = effectiveBasis(config.costBasis) === "subscription" ? subscriptionPrices(snapshot, config.subscriptionPlans, { free: config.freeTiers === false ? false : config.freeTiers === "limited" ? "limited" : true, reading: config.planReading }) : undefined;
+  const plans = regular;
+  const detailFor = (costSource: TaskMetricSource): Detail => ({
+    costData: taskMetricData(snapshot, view.costBenchmark ?? costSource, "cost"), costSource, plans,
+    resetBoosts: plans && config.planResets === true ? planResetBoosts(snapshot, { fableResets: config.fableResets }) : undefined,
+    excluded: [], candidateModelIds: [],
   });
-  const candidateModelIds = [...new Set(candidates.map((v) => v.modelId))];
-  const hidden = new Set(config.excludeModels ?? []), only = config.onlyModels && new Set(config.onlyModels);
-  const pool = candidates.filter((v) => !hidden.has(v.modelId) && (!only || only.has(v.modelId)));
+  let costSource = costSourceOf(snapshot, config.costSource), detail = detailFor(costSource);
+  let ranked = rankVariants(c, config, shares, view, detail);
+  // An unchosen source that barely covers this view's rows gives way to Artificial Analysis (`costSourceOf`), priced again from it.
+  const fitted = view.costBenchmark ? costSource : costSourceOf(snapshot, config.costSource, ranked);
+  if (fitted !== costSource) { costSource = fitted; detail = detailFor(fitted); ranked = rankVariants(c, config, shares, view, detail); }
+  const excluded = detail.excluded;
+  let out = ordered(ranked, config);
+  markFrontier(out);
+  // Apply display defaults after scoring so hidden models still shape normalization.
+  const keep = (config.highlight ?? []).map((h) => h.split("@")[0]);
+  const curated = !view.defaultView || config.excludeModels !== undefined || config.onlyModels !== undefined;
+  const hidden = curated ? new Set<string>() : defaultHidden(out, config, !!view.costFocus, keep);
+  let estimated = progressEstimates(snapshot, ranked, excluded, config.variants === "best");
+  // Estimates never change which ranked models a view drops; they only go when a newer version replaces them.
+  if (!curated && estimated.length) { const gone = supersededModelIds([...out, ...estimated], keep); estimated = estimated.filter((r) => !gone.has(r.model.id)); }
+  if (hidden.size) { out = out.filter((r) => !hidden.has(r.model.id)); out.forEach((r, i) => (r.rank = i + 1)); }
+  return { config, benchmarks: shares, ranked: out, excluded, costSource, timeSource: timeSourceOf(snapshot, config.timeSource, ranked), candidateModelIds: detail.candidateModelIds, autoHidden: [...hidden], estimated, ...(detail.fit ? { fit: detail.fit } : {}) };
+}
 
-  // raw values per benchmark over the pool -> normalizers
-  type Resolved = { normalizedEstimate: boolean; raw: number; from: string; sourceVariantId: string; sourceUrl: string; substituted: boolean; estimateKind?: BenchValue["estimateKind"]; effortFactor?: number; evidence?: string[] };
-  const rawByBench = new Map<string, Map<string, Resolved>>();
-  for (const s of shares) {
-    const m = new Map<string, Resolved>();
-    for (const v of pool) {
-      const r = lookupEffort(idx, benches, s.benchmark.id, v, config.effortMatching === "strict" || strictness === 100 || s.benchmark.proxy === true || ["cost", "speed"].includes(s.benchmark.category), strictness < 100);
-      if (!r) continue;
-      const substituted = r.obs.variantId !== v.id;
-      const adjustment = substituted ? effortAdjustment(idx, benches, normalizeMeasured, s.benchmark.id, v, r.obs, strictness) : undefined;
-      if (substituted && !adjustment) continue;
-      const shippedKind = (r.obs.details?.priorsEstimate as { estimateKind?: string } | undefined)?.estimateKind;
-      m.set(v.id, { normalizedEstimate: Boolean(r.obs.details?.priorsEstimate), raw: r.value ?? r.obs.value, from: r.from, sourceVariantId: (r.obs.details?.priorsEstimate as { sourceVariantId?: string } | undefined)?.sourceVariantId ?? r.obs.variantId, sourceUrl: r.obs.sourceUrl, substituted: substituted || r.estimated === true, estimateKind: r.estimated ? (shippedKind === "cross-effort" ? "effort" : shippedKind === "performance" ? "performance" : "calibrated-fallback") : substituted ? "effort" : undefined, ...adjustment, evidence: [...(r.evidence ?? []), ...(adjustment?.evidence ?? [])] });
-    }
-    rawByBench.set(s.benchmark.id, m);
-  }
-  const norm = new Map(shares.map((s) => [s.benchmark.id, makeNormalizer(s.benchmark, [...rawByBench.get(s.benchmark.id)!.values()].map((x) => x.raw))]));
-  const normValue = (bid: string, vid: string) => { const r = rawByBench.get(bid)!.get(vid); return r ? { ...r, value: clamp(norm.get(bid)!(r.raw) * (r.effortFactor ?? 1), 0, 100) } : undefined; };
-  const observedValue = (bid: string, vid: string) => { const v = normValue(bid, vid); return v?.substituted ? undefined : v; };
+/** Scores alone, for a walk over many dates: rows carry no per-benchmark values, costs or exclusions. The same arithmetic as `computeIndex`. */
+export function rankScores(c: Columns, config: IndexConfig): RankedVariant[] {
+  const shares = sharesOf(c, config);
+  return shares.length ? ordered(rankVariants(c, config, shares, {}), config) : [];
+}
 
-  // eligibility: explicit required gates first, then the measured-coverage floor —
-  // a variant is ranked only when observed or effort-substituted values cover at
-  // least strictness% of the index's weight. Peer-estimated values do not count.
-  const ranked: RankedVariant[] = [];
-  const excluded: IndexResult["excluded"] = [];
-  const floor = minMeasuredShare(config);
-  for (const v of pool) {
-    const model = models.get(v.modelId)!;
-    let measured = 0;
-    const unmeasured: string[] = [];
-    for (const s of shares) {
-      const nv = normValue(s.benchmark.id, v.id);
-      if (nv && (!nv.substituted || nv.estimateKind === "effort")) measured += s.share;
-      else unmeasured.push(s.benchmark.id);
-    }
-    const measuredShare = measured / 100;
-    const missingRequired = shares.filter((s) => s.required && !rawByBench.get(s.benchmark.id)!.has(v.id)).map((s) => s.benchmark.id);
-    if (missingRequired.length) { excluded.push({ variant: v, model, missing: missingRequired, reason: "required", measuredShare }); continue; }
-    if (measuredShare < floor - 1e-9) { excluded.push({ variant: v, model, missing: unmeasured, reason: "coverage", measuredShare }); continue; }
+function sharesOf(c: Columns, config: IndexConfig): IndexResult["benchmarks"] {
+  const used = Object.entries(config.weights).filter(([id, w]) => { if (!(w > 0)) return false; const b = c.benchIndex.get(id); return b !== undefined && c.bench[b] !== undefined; });
+  const total = used.reduce((a, [, w]) => a + w, 0);
+  if (!used.length || total <= 0) return [];
+  return used.map(([id, w]) => ({ benchmark: c.bench[c.benchIndex.get(id)!]!, share: (w / total) * 100, required: isBenchmarkRequired(config, id) }));
+}
 
-    const values: BenchValue[] = [];
-    let num = 0, den = 0, covered = 0;
-    for (const s of shares) {
-      const nv = normValue(s.benchmark.id, v.id);
-      if (nv) {
-        const { raw, normalizedEstimate, ...publicValue } = nv;
-        values.push({ benchmarkId: s.benchmark.id, ...publicValue, ...(normalizedEstimate || nv.estimateKind === "calibrated-fallback" ? {} : { raw }), estimated: nv.substituted });
-        num += nv.value * s.share; den += s.share; if (!nv.substituted) covered += s.share; continue;
-      }
-      if (!config.estimateMissing || strictness === 100) continue; // renormalize: just skip
-      const est = estimate(v, s.benchmark.id, pool, shares.map((x) => x.benchmark.id), observedValue, models, 5, strictness);
-      if (est != null) { values.push({ benchmarkId: s.benchmark.id, value: est, estimated: true, estimateKind: "peer" }); num += est * s.share; den += s.share; }
-    }
-    if (den <= 0) continue;
-    const measuredCost = costData.get(v.id);
-    // Preserve AA's mix-weighted cost when every selected benchmark publishes it.
-    const aaCosts = (config.costSource ?? "aa") === "aa" ? shares.map((s) => ({ share: s.share, observation: idx.get(s.benchmark.id)?.get(v.id) })) : [];
-    const weightedAaCost = aaCosts.length && aaCosts.every(({ observation: o }) => o?.sourceModelId && o.costUsd != null && Number.isFinite(o.costUsd) && o.costUsd >= 0)
-      ? aaCosts.reduce((sum, { share, observation: o }) => sum + o!.costUsd! * share / 100, 0) : undefined;
-    const cost = weightedAaCost != null ? { usd: weightedAaCost, source: "AA measured task costs, weighted by this mix" } : measuredCost ? { usd: measuredCost.value, source: taskMetricDescription(config.costSource ?? "aa", "cost") + (measuredCost.observation.harness ? ` · ${measuredCost.observation.harness}` : "") } : undefined;
-    // Subscription basis: the measured API cost scaled by the share of API price the plan works out to.
-    // Models without a first-party plan keep their API cost — that is what they cost to use.
-    const plan = cost && plans?.get(model.id);
-    if (cost && plan) { cost.usd *= plan.ratio; cost.source += plan.ratio === 0 ? ` · free on ${plan.plan}` : ` · ${plan.plan}, ${subscriptionShare(plan.ratio)} of API price at full use`; }
-    const speedObs = idx.get(SPEED_BENCHMARK)?.get(v.id);
-    ranked.push({ variant: v, model, score: num / den, coverage: Math.min(1, Math.round(covered * 1e4) / 1e6), measuredShare, values, mixedEfforts: values.some((value) => value.estimateKind === "effort"), costUsd: cost?.usd, costSource: cost?.source, costPlan: plan || undefined, speed: speedObs && speedObs.value > 0 ? speedObs.value : undefined, onFrontier: false, rank: 0 });
-  }
-
+function ordered(ranked: RankedVariant[], config: IndexConfig): RankedVariant[] {
   let out = ranked;
   if (config.variants === "best") {
     const best = new Map<string, RankedVariant>();
@@ -391,46 +433,388 @@ export function computeIndex(snapshot: Snapshot, config: IndexConfig): IndexResu
   }
   out.sort((a, b) => b.score - a.score);
   out.forEach((r, i) => (r.rank = i + 1));
-  markFrontier(out);
-  return { config, benchmarks: shares, ranked: out, excluded, candidateModelIds };
+  return out;
 }
 
-/**
- * Peer estimate for a missing benchmark: k nearest variants (by mean abs diff on shared
- * normalized scores) that do have the benchmark, restricted to a release window when dates
- * exist. Returns the peers' value shifted by the target's average offset on shared benchmarks.
- */
-function estimate(
-  target: Variant, benchmarkId: string, pool: Variant[], benchIds: string[],
-  normValue: (bid: string, vid: string) => { value: number } | undefined, models: Map<string, Model>, k = 5, strictness = 50,
-): number | undefined {
-  const tm = models.get(target.modelId);
-  const tVals = new Map(benchIds.filter((b) => b !== benchmarkId).map((b) => [b, normValue(b, target.id)?.value]).filter((x): x is [string, number] => x[1] != null));
-  // Above moderate strictness a target needs real measured evidence of its own —
-  // a single strong benchmark must not seed estimates across the whole mix.
-  if (tVals.size < (strictness >= 50 ? 2 : 1)) return undefined;
-  const cands: { dist: number; adj: number }[] = [];
-  for (const p of pool) {
-    if (p.modelId === target.modelId) continue; // don't lean on sibling efforts; they share the gap
-    const pv = normValue(benchmarkId, p.id); if (!pv) continue;
-    const pm = models.get(p.modelId);
-    if (tm?.releaseDate && pm?.releaseDate && Math.abs(daysBetween(tm.releaseDate, pm.releaseDate)) > 365 - strictness * 2.75) continue;
-    if (tm?.priceTier && pm?.priceTier && tm.priceTier !== pm.priceTier) continue;
-    let d = 0, n = 0, off = 0;
-    for (const [b, tv] of tVals) { const x = normValue(b, p.id)?.value; if (x == null) continue; d += Math.abs(tv - x); off += tv - x; n++; }
-    if (n < (strictness >= 75 ? 3 : strictness >= 50 ? 2 : 1)) continue;
-    // Shrink the peer offset by evidence: off/(n+1) applies half the gap on
-    // one shared benchmark, converging to the full offset as evidence grows.
-    cands.push({ dist: d / n + (n < 2 ? 10 : 0), adj: pv.value + off / (n + 1) });
+/** What a full result adds to the scores. */
+interface Detail {
+  costData: ReturnType<typeof taskMetricData>;
+  /** The index's cost source, its default resolved against the snapshot (T3 Code's real use where present, else AA). */
+  costSource: TaskMetricSource;
+  plans?: Map<string, SubscriptionPrice>;
+  resetBoosts?: ReturnType<typeof planResetBoosts>;
+  excluded: IndexResult["excluded"];
+  candidateModelIds: string[];
+  fit?: ScoringFit;
+}
+
+// A resolved value's state, per cell (pool position × share).
+const CELL_PRESENT = 1, CELL_SUBSTITUTED = 2, CELL_ESTIMATED = 4, CELL_EFFORT = 8;
+const DONORS = 5;
+/** More than the rounding between a mean of log differences and the mean of the logs of ratios. */
+const ROUNDING = 1e-9;
+
+/** `xs[k]` of the first `n` values once sorted; reorders them. */
+function select(xs: Float64Array, n: number, k: number): number {
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const pivot = xs[(lo + hi) >> 1];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (xs[i] < pivot) i++;
+      while (xs[j] > pivot) j--;
+      if (i <= j) { const t = xs[i]; xs[i] = xs[j]; xs[j] = t; i++; j--; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
   }
-  if (!cands.length) return undefined;
-  cands.sort((a, b) => a.dist - b.dist);
-  const top = cands.slice(0, k);
-  const wsum = top.reduce((a, c) => a + 1 / (1 + c.dist), 0);
-  return clamp(top.reduce((a, c) => a + (c.adj * (1 / (1 + c.dist))) / wsum, 0), 0, 100);
+  return xs[k];
 }
 
-function daysBetween(a: string, b: string) { return (new Date(a).getTime() - new Date(b).getTime()) / 86_400_000; }
+const weigh = (list: Nearest, soft: number, methods: number, total: number) => {
+  let sum = 0;
+  for (let i = 0; i < list.n; i++) sum += 1 / (soft + list.dist[i]);
+  for (let i = 0; i < list.n; i++) total += list.pred[i] * ((1 / (soft + list.dist[i])) / sum / methods);
+  return total;
+};
+/** The up to `DONORS` closest donors, ties in the order they came. */
+class Nearest {
+  n = 0; dist = new Float64Array(DONORS); pred = new Float64Array(DONORS); peer = new Int32Array(DONORS);
+  add(dist: number, pred: number, peer: number) {
+    if (this.n === DONORS && !(dist < this.dist[DONORS - 1])) return;
+    let i = this.n < DONORS ? this.n++ : DONORS - 1;
+    for (; i > 0 && dist < this.dist[i - 1]; i--) { this.dist[i] = this.dist[i - 1]; this.pred[i] = this.pred[i - 1]; this.peer[i] = this.peer[i - 1]; }
+    this.dist[i] = dist; this.pred[i] = pred; this.peer[i] = peer;
+  }
+}
+
+function rankVariants(c: Columns, config: IndexConfig, shares: IndexResult["benchmarks"], view: ViewOptions, detail?: Detail): RankedVariant[] {
+  const { nb, at, value, flags, panelLog, harness, variants, models, vIndex, vModel, vRank, vSiblings, mLlm, mReleaseMs, mTier, idRank, family, pairable, panel } = c;
+  const S = shares.length, strictness = strictnessOf(config);
+  const shareBench = Int32Array.from(shares, (s) => c.benchIndex.get(s.benchmark.id)!), shareOf = Float64Array.from(shares, (s) => s.share);
+
+  // pool: llm variants with at least one used benchmark value, passing filters
+  const after = config.releasedAfter === undefined ? defaultReleasedAfter(c.date) : config.releasedAfter;
+  const allowed = new Uint8Array(models.length);
+  for (let i = 0; i < models.length; i++) {
+    const m = models[i];
+    allowed[i] = mLlm[i] && !(config.labs?.length && !config.labs.includes(m.labId)) && !(after && m.releaseDate && m.releaseDate < after) ? 1 : 0;
+  }
+  const hidden = config.excludeModels?.length ? new Set(config.excludeModels) : undefined, only = config.onlyModels && new Set(config.onlyModels);
+  const candidateModels = detail && new Set<string>();
+  const pooled = new Int32Array(variants.length);
+  let P = 0;
+  for (let pos = 0; pos < variants.length; pos++) {
+    const m = vModel[pos];
+    if (m < 0 || !allowed[m]) continue;
+    let any = false;
+    for (let s = 0; s < S && !any; s++) any = lookup(c, shareBench[s], vIndex[pos]) >= 0;
+    if (!any) continue;
+    const modelId = variants[pos].modelId;
+    candidateModels?.add(modelId);
+    if (!hidden?.has(modelId) && (!only || only.has(modelId))) pooled[P++] = pos;
+  }
+  if (detail) detail.candidateModelIds = [...candidateModels!];
+
+  // Resolve every cell: raw values per benchmark over the pool, then their normalizers.
+  const n = S * P;
+  const cell = new Uint8Array(n), raw = new Float64Array(n), norm = new Float64Array(n), observed = new Float64Array(n).fill(NaN);
+  const cellRow = detail && new Int32Array(n), cellBench = detail && new Int32Array(n), cellVariant = detail && new Int32Array(n), cellFactor = detail && new Float64Array(n);
+  const cellRoute = detail && new Map<number, EstimationRoute>(), cellEvidence = detail && new Map<number, number[]>();
+  const strict = Uint8Array.from(shares, (s) => config.effortMatching === "strict" || strictness === 100 || effortLocked(s.benchmark) ? 1 : 0);
+  // Effort pairs repeat across a variant's benchmarks, so the paired evidence is read once for each donor.
+  const pairBench = new Int32Array(pairable.length), pairNum = new Float64Array(pairable.length), pairDen = new Float64Array(pairable.length);
+  const minimumPairs = strictness >= 95 ? 3 : strictness >= 75 ? 2 : 1;
+  for (let pp = 0; pp < P; pp++) {
+    const pos = pooled[pp], v = vIndex[pos];
+    const to = vRank[pos] === DEFAULT_RANK ? -1 : vRank[pos];
+    let pairDonor = -1, pairs = 0;
+    for (let s = 0; s < S; s++) {
+      const row = lookupEffort(c, shareBench[s], v, vRank[pos], vSiblings[pos], strict[s] === 1, strictness < 100);
+      if (row < 0) continue;
+      const k = pp * S + s, donor = foundVariant, from = foundBench, route = foundRoute, f = flags[row];
+      const estimated = route !== undefined || (donor === v && (f & ROW_INFERRED) !== 0), substituted = donor !== v;
+      let factor = NaN;
+      if (substituted) {
+        const was = idRank[donor] === DEFAULT_RANK ? -1 : idRank[donor];
+        if (was < 0 || to < 0 || strictness === 100 || (strictness >= 85 && Math.abs(was - to) > 1)) continue;
+        if (pairDonor !== donor) {
+          pairDonor = donor; pairs = 0;
+          const a0 = v * nb, d0 = donor * nb;
+          for (let i = 0; i < pairable.length; i++) {
+            const b = pairable[i], a = at[a0 + b], d = at[d0 + b];
+            if (a < 0 || d < 0 || (flags[a] | flags[d]) & (ROW_INFERRED | ROW_NOTE_ESTIMATED) || harness[a] !== harness[d]) continue;
+            const measure = measuredNormalizer(c, b), denominator = measure(value[d]), numerator = measure(value[a]);
+            if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator < 5) continue;
+            pairBench[pairs] = b; pairNum[pairs] = numerator; pairDen[pairs] = denominator; pairs++;
+          }
+        }
+        // Ratio of means over paired, directly measured benchmarks outside the two version families. Each benchmark counts once.
+        const f1 = family[shareBench[s]], f2 = family[from];
+        let count = 0, top = 0, bottom = 0;
+        for (let i = 0; i < pairs; i++) { const g = family[pairBench[i]]; if (g !== f1 && g !== f2) { top += pairNum[i]; bottom += pairDen[i]; count++; } }
+        if (count < minimumPairs) continue;
+        const adjusted = shrinkEffortFactor(top / bottom, count, to - was);
+        if (adjusted === undefined) continue;
+        factor = adjusted;
+        if (cellEvidence) { const list: number[] = []; for (let i = 0; i < pairs; i++) { const g = family[pairBench[i]]; if (g !== f1 && g !== f2) list.push(pairBench[i]); } cellEvidence.set(k, list); }
+      }
+      cell[k] = CELL_PRESENT | (substituted || estimated ? CELL_SUBSTITUTED : 0) | (estimated ? CELL_ESTIMATED : 0)
+        | ((estimated ? f & ROW_EFFORT : substituted) ? CELL_EFFORT : 0);
+      raw[k] = route ? foundValue : value[row];
+      norm[k] = factor;
+      if (detail) { cellRow![k] = row; cellBench![k] = from; cellVariant![k] = donor; cellFactor![k] = factor; if (route) cellRoute!.set(k, route); }
+    }
+  }
+  const normalizers = shares.map((share, s) => {
+    const values: number[] = [];
+    for (let k = s; k < n; k += S) if (cell[k]) values.push(raw[k]);
+    return makeNormalizer(share.benchmark, values);
+  });
+  for (let s = 0; s < S; s++) {
+    const f = normalizers[s];
+    for (let k = s; k < n; k += S) {
+      if (!cell[k]) continue;
+      const factor = norm[k];
+      norm[k] = clamp(f(raw[k]) * (factor === factor ? factor : 1), 0, 100);
+      if (!(cell[k] & CELL_SUBSTITUTED)) observed[k] = norm[k];
+    }
+  }
+
+  // A scoring method other than the average fits its curves once, over the pool. The default path never gets here.
+  const scoreBy = config.scoring && P ? methodScorer(config.scoring, { c, P, S, pooled, shareBench, shareOf, cell, norm, observed }) : undefined;
+  if (scoreBy && detail) detail.fit = scoreBy.fit;
+
+  // Peer estimates. A missing cell has no observed value and no panel score of its own (either would have resolved), so what a
+  // target shares with a peer does not depend on which benchmark is missing: it is worked out once per target.
+  const window = 365 - strictness * 2.75, needShared = strictness >= 75 ? 3 : strictness >= 50 ? 2 : 1, needObserved = strictness >= 50 ? 2 : 1, minPanel = strictness >= 75 ? 10 : 8;
+  let peers: Int32Array | undefined, peerCount = 0, mixShared: Int32Array, mixGap: Float64Array, mixOffset: Float64Array, panelNear: Float64Array, panelDist: Float64Array, panelRatio: Float64Array;
+  let panelFor = -1, panelCount = 0, poolLog: Float64Array | undefined;
+  const targetObserved = new Int32Array(S), targetPanelAt = new Int32Array(panel.length), targetPanelValue = new Float64Array(panel.length), targetPanelLog = new Float64Array(panel.length), ratios = new Float64Array(panel.length);
+  let observedCount = 0;
+  const preparePeers = (pp: number) => {
+    if (!peers) { peers = new Int32Array(P); mixShared = new Int32Array(P); mixGap = new Float64Array(P); mixOffset = new Float64Array(P); panelNear = new Float64Array(P); panelDist = new Float64Array(P); panelRatio = new Float64Array(P); }
+    const tm = vModel[pooled[pp]], tMs = mReleaseMs[tm], tTier = mTier[tm];
+    peerCount = 0;
+    for (let q = 0; q < P; q++) {
+      const pm = vModel[pooled[q]];
+      if (variants[pooled[q]].modelId === variants[pooled[pp]].modelId) continue; // don't lean on sibling efforts; they share the gap
+      // NaN (no release date) compares false, so it never excludes.
+      if (Math.abs((tMs - mReleaseMs[pm]) / 86_400_000) > window) continue;
+      if (tTier && mTier[pm] && tTier !== mTier[pm]) continue;
+      peers[peerCount++] = q;
+    }
+    observedCount = 0;
+    const t0 = pp * S;
+    for (let s = 0; s < S; s++) if (observed[t0 + s] === observed[t0 + s]) targetObserved[observedCount++] = s;
+    for (let i = 0; i < peerCount; i++) {
+      const q0 = peers[i] * S;
+      let d = 0, shared = 0, off = 0;
+      for (let j = 0; j < observedCount; j++) {
+        const s = targetObserved[j], x = observed[q0 + s];
+        if (x !== x) continue;
+        const tv = observed[t0 + s];
+        d += Math.abs(tv - x); off += tv - x; shared++;
+      }
+      mixShared[i] = shared; mixGap[i] = d; mixOffset[i] = off;
+    }
+  };
+  // Ranks peers by the difference of logs, which costs a subtraction and is within rounding of the ratio's log. Only the peers that can make the top get the exact figures.
+  const preparePanel = (pp: number) => {
+    panelFor = pp;
+    if (!poolLog) {
+      poolLog = new Float64Array(P * panel.length);
+      for (let q = 0, k = 0; q < P; q++) {
+        const v0 = vIndex[pooled[q]] * nb;
+        for (let i = 0; i < panel.length; i++, k++) { const r = at[v0 + panel[i]]; poolLog[k] = r < 0 ? NaN : panelLog[r]; }
+      }
+    }
+    const t = vIndex[pooled[pp]] * nb, np = panel.length;
+    panelCount = 0;
+    for (let i = 0; i < np; i++) {
+      const r = at[t + panel[i]];
+      if (r < 0 || flags[r] & ROW_INFERRED || !Number.isFinite(value[r]) || value[r] <= 0) continue;
+      targetPanelAt[panelCount] = i; targetPanelValue[panelCount] = value[r]; targetPanelLog[panelCount++] = Math.log(value[r]);
+    }
+    for (let i = 0; i < peerCount; i++) {
+      const q = peers![i] * np;
+      let shared = 0, d = 0;
+      for (let j = 0; j < panelCount; j++) {
+        const x = poolLog[q + targetPanelAt[j]];
+        if (x === x) { d += Math.abs(targetPanelLog[j] - x); shared++; }
+      }
+      panelNear[i] = shared < minPanel ? NaN : d / shared; panelDist[i] = NaN;
+    }
+  };
+  const panelExact = (i: number) => {
+    const q = vIndex[pooled[peers![i]]] * nb;
+    let shared = 0, d = 0;
+    for (let j = 0; j < panelCount; j++) {
+      const r = at[q + panel[targetPanelAt[j]]];
+      if (r < 0 || panelLog[r] !== panelLog[r]) continue;
+      const ratio = targetPanelValue[j] / value[r];
+      ratios[shared++] = ratio; d += Math.abs(Math.log(ratio));
+    }
+    panelDist[i] = d / shared; panelRatio[i] = select(ratios, shared, Math.floor(shared / 2));
+  };
+  const mix = new Nearest(), byPanel = new Nearest(), near = new Nearest();
+  let estimateValue = 0;
+  /**
+   * Peer estimate for a missing benchmark: the weighted average of up to two guesses.
+   * Mix match: the k variants closest on the benchmarks in the mix, each shifted by the target's average offset on them.
+   * Panel match (percent benchmarks, unless `peerMethod` is "mix"): the k variants whose scores are closest, as ratios, across every
+   * benchmark both have; each is scaled by the median ratio. Restricted to a release window, price tier and other
+   * models. The range is the spread between the donors' own guesses, never narrower than 1.5 points.
+   */
+  const estimate = (pp: number, s: number): boolean => {
+    // Above moderate strictness a target needs real measured evidence of its own —
+    // a single strong benchmark must not seed estimates across the whole mix.
+    if (observedCount < needObserved) return false;
+    const b = shares[s].benchmark, usePanel = view.peerMethod !== "mix" && b.unit === "percent" && b.higherIsBetter;
+    if (usePanel && panelFor !== pp) preparePanel(pp);
+    mix.n = byPanel.n = near.n = 0;
+    for (let i = 0; i < peerCount; i++) {
+      const q = peers![i], pv = observed[q * S + s];
+      if (pv !== pv) continue;
+      const shared = mixShared[i];
+      // Shrink the peer offset by evidence: off/(n+1) applies half the gap on
+      // one shared benchmark, converging to the full offset as evidence grows.
+      if (shared >= needShared) mix.add(mixGap[i] / shared + (shared < 2 ? 10 : 0), pv + mixOffset[i] / (shared + 1), q);
+      if (usePanel && panelNear[i] === panelNear[i]) near.add(panelNear[i], 0, i);
+    }
+    if (near.n) {
+      const reach = near.n < DONORS ? Infinity : near.dist[DONORS - 1] + ROUNDING;
+      for (let i = 0; i < peerCount; i++) {
+        if (!(panelNear[i] <= reach)) continue;
+        const q = peers![i], pv = observed[q * S + s];
+        if (pv !== pv) continue;
+        if (panelDist[i] !== panelDist[i]) panelExact(i);
+        byPanel.add(panelDist[i], pv * panelRatio[i], q);
+      }
+    }
+    if (!mix.n && !byPanel.n) return false;
+    const methods = (mix.n ? 1 : 0) + (byPanel.n ? 1 : 0);
+    let total = 0;
+    total = weigh(mix, 1, methods, total); total = weigh(byPanel, 0.05, methods, total);
+    estimateValue = clamp(total, 0, 100);
+    return true;
+  };
+  const peerDetail = (value: number) => {
+    const methods = (mix.n ? 1 : 0) + (byPanel.n ? 1 : 0);
+    const guesses: { variantId: string; pred: number; weight: number }[] = [];
+    for (const [list, soft] of [[mix, 1], [byPanel, 0.05]] as const) {
+      if (!list.n) continue;
+      let sum = 0;
+      for (let i = 0; i < list.n; i++) sum += 1 / (soft + list.dist[i]);
+      for (let i = 0; i < list.n; i++) guesses.push({ variantId: variants[pooled[list.peer[i]]].id, pred: list.pred[i], weight: (1 / (soft + list.dist[i])) / sum / methods });
+    }
+    const sd = Math.sqrt(guesses.reduce((sum, g) => sum + g.weight * (g.pred - value) ** 2, 0));
+    const half = Math.max(1.5, 1.5 * sd);
+    const byVariant = new Map<string, PeerDonor>();
+    for (const g of guesses) { const prev = byVariant.get(g.variantId); byVariant.set(g.variantId, { variantId: g.variantId, value: g.pred, weight: (prev?.weight ?? 0) + g.weight }); }
+    return { range: [clamp(value - half, 0, 100), clamp(value + half, 0, 100)] as [number, number], donors: [...byVariant.values()].sort((x, y) => y.weight - x.weight) };
+  };
+
+  // eligibility: explicit required gates first, then the measured-coverage floor —
+  // a variant is ranked only when observed or effort-substituted values cover at
+  // least strictness% of the index's weight. Peer-estimated values do not count.
+  const ranked: RankedVariant[] = [];
+  // SI is already a published capability score, not a percentage. Keep normalized cells for
+  // mixed weights and alternate scoring methods, and the original units for SI on its own.
+  const useSI = publishedSI(config);
+  const floor = minMeasuredShare(config);
+  const speedBench = c.benchIndex.get(SPEED_BENCHMARK);
+  for (let pp = 0; pp < P; pp++) {
+    const pos = pooled[pp], v = variants[pos], t0 = pp * S, vi = vIndex[pos];
+    let measured = 0, missingRequired = false;
+    for (let s = 0; s < S; s++) {
+      const f = cell[t0 + s];
+      if (f && (!(f & CELL_SUBSTITUTED) || f & CELL_EFFORT)) measured += shareOf[s];
+      if (!f && shares[s].required) missingRequired = true;
+    }
+    const measuredShare = measured / 100;
+    if (missingRequired) { detail?.excluded.push({ variant: v, model: models[vModel[pos]], missing: shares.filter((x, s) => x.required && !cell[t0 + s]).map((x) => x.benchmark.id), reason: "required", measuredShare }); continue; }
+    if (measuredShare < floor - 1e-9) {
+      detail?.excluded.push({ variant: v, model: models[vModel[pos]], missing: shares.filter((_, s) => { const f = cell[t0 + s]; return !(f && (!(f & CELL_SUBSTITUTED) || f & CELL_EFFORT)); }).map((x) => x.benchmark.id), reason: "coverage", measuredShare });
+      continue;
+    }
+
+    const values: BenchValue[] = [];
+    let num = 0, den = 0, covered = 0, prepared = false;
+    for (let s = 0; s < S; s++) {
+      const k = t0 + s, f = cell[k], share = shareOf[s];
+      if (f) {
+        const substituted = (f & CELL_SUBSTITUTED) !== 0;
+        if (detail) values.push(benchValue(c, shares[s].benchmark.id, f, norm[k], raw[k], cellRow![k], cellBench![k], cellVariant![k] !== vi, cellFactor![k], cellRoute!.size ? cellRoute!.get(k) : undefined, cellEvidence!.size ? cellEvidence!.get(k) : undefined, v.id));
+        num += norm[k] * share; den += share; if (!substituted) covered += share; continue;
+      }
+      if (!config.estimateMissing || strictness === 100) continue; // renormalize: just skip
+      if (!prepared) { preparePeers(pp); prepared = true; }
+      if (estimate(pp, s)) {
+        if (detail) { const { range, donors } = peerDetail(estimateValue); values.push({ benchmarkId: shares[s].benchmark.id, value: estimateValue, estimated: true, estimateKind: "peer", estimateRange: range, donors }); }
+        num += estimateValue * share; den += share;
+      }
+    }
+    if (den <= 0) continue;
+    const model = models[vModel[pos]];
+    const coverage = Math.min(1, Math.round(covered * 1e4) / 1e6);
+    let score = useSI ? raw[t0] : num / den, method: MethodScore | undefined;
+    if (scoreBy) { const m = scoreBy(pp); method = { method: config.scoring!, average: score, range: m.range, theta: m.theta, se: m.se, used: m.used }; score = m.score; }
+    if (!detail) { ranked.push({ variant: v, model, score, coverage, measuredShare, values, onFrontier: false, rank: 0, ...(method ? { method } : {}) }); continue; }
+    const measuredCost = detail.costData.get(v.id);
+    // Preserve AA's mix-weighted cost when every selected benchmark publishes it.
+    let weightedAaCost: number | undefined;
+    if (!view.costBenchmark && detail.costSource === "aa") {
+      weightedAaCost = 0;
+      for (let s = 0; s < S; s++) {
+        const r = at[vi * nb + shareBench[s]], o = r >= 0 ? c.rows[r] : undefined;
+        if (!(o?.sourceModelId && o.costUsd != null && Number.isFinite(o.costUsd) && o.costUsd >= 0)) { weightedAaCost = undefined; break; }
+        weightedAaCost += o.costUsd * shareOf[s] / 100;
+      }
+    }
+    const viewCost = view.costBenchmark ? c.bench[c.benchIndex.get(view.costBenchmark) ?? -1] : undefined;
+    let cost = weightedAaCost != null ? { usd: weightedAaCost, source: "AA measured task costs, weighted by this mix" } : measuredCost ? { usd: measuredCost.value, source: (view.costBenchmark ? `${viewCost?.name ?? view.costBenchmark} · measured cost per task` : taskMetricDescription(detail.costSource, "cost")) + (measuredCost.observation.harness ? ` · ${measuredCost.observation.harness}` : "") } : undefined;
+    // Subscription basis: the measured API cost scaled by the share of API price the plan works out to.
+    // Models without a first-party plan keep their API cost — that is what they cost to use.
+    // Limit resets (src/data/plan-resets.ts) give the plan's subscribers extra usage, so its share of API price falls by that factor.
+    // A Claude Fable grant refills Fable's own cap, so Fable 5.2 gets its own (larger) boost (resetBoostFor).
+    // A free tier needs no token measurement. A paid plan still needs the selected source's cost.
+    const offer = detail.plans?.get(model.id);
+    const listed = (cost || offer?.ratio === 0) ? offer : undefined;
+    const reset = listed && listed.ratio > 0 ? detail.resetBoosts?.get(model.labId) : undefined, boost = resetBoostFor(reset, model.id);
+    const plan = listed && boost > 1 ? { ...listed, ratio: listed.ratio / boost, ...(listed.aaCostRatio ? { aaCostRatio: listed.aaCostRatio / boost } : {}) } : listed;
+    if (cost && plan) { cost.usd *= (!view.costBenchmark && detail.costSource === "aa" ? plan.aaCostRatio : undefined) ?? plan.ratio; cost.source += plan.ratio === 0 ? ` · free on ${plan.plan}` : ` · ${plan.plan}, ${subscriptionShare(plan.ratio)} of API price at full use${reset && boost > 1 ? `, with ${reset.resets} limit resets in 30 days${reset.banked ? ` (${reset.banked} banked)` : ""}` : ""}`; }
+    else if (plan?.ratio === 0) cost = { usd: 0, source: `Free on ${plan.plan}` };
+    const fit = useSI ? fittedEffort(c.rows[cellRow![t0]]) : undefined;
+    const only = S === 1 ? at[vi * nb + shareBench[0]] : -1, guessed = only >= 0 && (c.flags[only] & ROW_NOTE_ESTIMATED) !== 0 && AUTHOR_ESTIMATE.test(c.rows[only].note ?? "");
+    const speedRow = speedBench === undefined ? -1 : at[vi * nb + speedBench];
+    ranked.push({ variant: v, model, score, ...(method ? { method } : {}), ...(useSI ? { eciScale: true } : {}), ...(fit ? { effortFit: fit } : {}), ...(guessed ? { authorEstimate: true as const } : {}), coverage, measuredShare, values, mixedEfforts: values.some((value) => value.estimateKind === "effort"), costUsd: cost?.usd, costSource: cost?.source, costPlan: plan || undefined, speed: speedRow >= 0 && value[speedRow] > 0 ? value[speedRow] : undefined, onFrontier: false, rank: 0 });
+  }
+  return ranked;
+}
+
+/** How a source notes a score its benchmark's author estimated (SiliconVal's other efforts, LLM2014's "~Estimated" rows). */
+export const AUTHOR_ESTIMATE = /\bestimated by the author\b/;
+
+function fittedEffort(o: Observation): RankedVariant["effortFit"] {
+  const e = o.details?.priorsEstimate as NonNullable<Snapshot["estimates"]>[number] | undefined;
+  return e?.estimateKind === "effort-fit" ? { pairs: e.pairs ?? 0, range: e.range } : undefined;
+}
+
+/** A resolved cell as the charts and the model detail read it. */
+function benchValue(c: Columns, benchmarkId: string, f: number, normalized: number, raw: number, row: number, from: number, substituted: boolean, factor: number, route: EstimationRoute | undefined, evidence: number[] | undefined, variantId: string): BenchValue {
+  const o = c.rows[row], explicit = o.details?.priorsEstimate as { sourceBenchmarkId?: string; sourceVariantId?: string; evidence?: string[] } | undefined;
+  const estimated = (f & CELL_ESTIMATED) !== 0, rf = c.flags[row];
+  const kind: BenchValue["estimateKind"] = estimated ? (rf & ROW_EFFORT ? "effort" : rf & ROW_PERFORMANCE ? "performance" : "calibrated-fallback") : substituted ? "effort" : undefined;
+  const found = route ? [route.evidenceId, ...(route.variantFactors?.[variantId] == null ? [] : ["Release-specific paired calibration"]), ...(route.pairedCount == null ? [] : [`${route.pairedCount} paired configurations`])]
+    : substituted ? undefined : explicit?.evidence ?? (rf & ROW_ASSUMED_TOP ? ["Real Index Top-effort assumption; native effort not published"] : undefined);
+  const list = found ? [...found] : [];
+  if (evidence) for (const b of evidence) list.push(c.benchIds[b]);
+  return {
+    benchmarkId, from: explicit?.sourceBenchmarkId ?? c.benchIds[from], sourceVariantId: explicit?.sourceVariantId ?? o.variantId, sourceUrl: o.sourceUrl,
+    substituted: (f & CELL_SUBSTITUTED) !== 0, estimateKind: kind, ...(factor === factor ? { effortFactor: factor } : {}), evidence: list, value: normalized,
+    ...(explicit || kind === "calibrated-fallback" ? {} : { raw }), estimated: (f & CELL_SUBSTITUTED) !== 0,
+  };
+}
 
 /** Pareto frontier over (cost asc, score): a point is on the frontier if no cheaper point scores >= it. */
 export function markFrontier(ranked: RankedVariant[]) {

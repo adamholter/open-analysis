@@ -1,7 +1,11 @@
 import { themeById, type PagePreset } from "@/lib/page-presets";
 
-/** Open Analysis themes: shadcn zinc, light and dark, Geist type, lab colours from the Analysis theme. */
-const FONTS = { sans: "var(--font-geist), Geist, Inter, system-ui, sans-serif", serif: "var(--font-geist), Geist, Inter, system-ui, sans-serif", mono: "var(--font-geist-mono), 'Geist Mono', ui-monospace, Menlo, monospace" };
+/** Open Analysis themes: crisp shadcn zinc light and dark, Geist type, Priors lab colors. */
+const FONTS = {
+  sans: "var(--font-geist), Geist, Inter, system-ui, sans-serif",
+  serif: "var(--font-geist), Geist, Inter, system-ui, sans-serif",
+  mono: "var(--font-geist-mono), 'Geist Mono', ui-monospace, Menlo, monospace",
+};
 const chart = { grid: "solid" as const, frontier: "dotted" as const, barLabels: "top" as const, barRadius: 3 };
 
 export const ZINC: PagePreset = {

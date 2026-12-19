@@ -1,4 +1,5 @@
 "use client";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { IconAdjustmentsHorizontal, IconInfoCircle, IconLink, IconPhoto, IconRotate, IconTable } from "@tabler/icons-react";
 import { useLabColor } from "./palette";
@@ -15,7 +16,6 @@ export const useHover = () => useSyncExternalStore((l) => { listeners.add(l); re
 /* ---------- scales ---------- */
 const STEPS = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
 const TICK_STEPS = [1, 2, 2.5, 5, 10];
-/** A round axis top just above the largest value, so the bars on screen fill the chart. */
 export function niceMax(v: number) {
   if (!(v > 0)) return 1;
   const p = 10 ** Math.floor(Math.log10(v)), n = v / p;
@@ -36,41 +36,45 @@ export function logTicks(lo: number, hi: number) {
 }
 export const tickText = (v: number) => (Math.abs(v) >= 1000 ? `${+(v / 1000).toFixed(1)}k` : Math.abs(v) >= 1 || v === 0 ? `${+v.toFixed(2)}` : `${+v.toPrecision(2)}`);
 
-/* ---------- text fitting ---------- */
+/* ---------- memoized text fitting (avoids per-hover canvas calls) ---------- */
 let ctx: CanvasRenderingContext2D | null = null;
-function textWidth(s: string, px: number) {
-  if (typeof document === "undefined") return s.length * px * 0.55;
+const widthCache = new Map<string, number>();
+function textWidth(s: string, px: number, useCanvas: boolean) {
+  if (!useCanvas || typeof document === "undefined") return s.length * px * 0.56;
+  const k = `${px}|${s}`;
+  const hit = widthCache.get(k);
+  if (hit != null) return hit;
   ctx ??= document.createElement("canvas").getContext("2d");
-  if (!ctx) return s.length * px * 0.55;
-  ctx.font = `500 ${px}px Geist, Inter, system-ui, sans-serif`;
-  return ctx.measureText(s).width;
+  const w = ctx ? ((ctx.font = `500 ${px}px Geist, Inter, system-ui, sans-serif`), ctx.measureText(s).width) : s.length * px * 0.56;
+  if (widthCache.size > 4000) widthCache.clear();
+  widthCache.set(k, w);
+  return w;
 }
-/** Model names wrap to at most two lines in the bar's slot; a cut name keeps its full text in the tooltip. */
-function wrap(name: string, width: number, px: number): string[] {
+function fit(s: string, width: number, px: number, useCanvas: boolean) {
+  if (textWidth(s, px, useCanvas) <= width) return s;
+  let t = s;
+  while (t.length > 2 && textWidth(`${t}…`, px, useCanvas) > width) t = t.slice(0, -1);
+  return `${t.trimEnd()}…`;
+}
+function wrap(name: string, width: number, px: number, useCanvas: boolean): string[] {
   const words = name.split(/\s+/), lines: string[] = [];
   let cur = "";
   for (const w of words) {
     const next = cur ? `${cur} ${w}` : w;
-    if (textWidth(next, px) <= width || !cur) cur = next; else { lines.push(cur); cur = w; }
+    if (textWidth(next, px, useCanvas) <= width || !cur) cur = next; else { lines.push(cur); cur = w; }
   }
   if (cur) lines.push(cur);
-  if (lines.length <= 2) return lines.map((l) => fit(l, width, px));
-  return [lines[0], fit(lines.slice(1).join(" "), width, px)];
-}
-function fit(s: string, width: number, px: number) {
-  if (textWidth(s, px) <= width) return s;
-  let t = s;
-  while (t.length > 2 && textWidth(`${t}…`, px) > width) t = t.slice(0, -1);
-  return `${t.trimEnd()}…`;
+  if (lines.length <= 2) return lines.map((l) => fit(l, width, px, useCanvas));
+  return [lines[0], fit(lines.slice(1).join(" "), width, px, useCanvas)];
 }
 
 /* ---------- bars ---------- */
 export interface Bar {
   key: string; modelId: string; name: string; labId: string; effort: string; value: number; releaseDate?: string;
-  /** Extra tooltip lines (already formatted). */ tip?: string[];
-  /** Faded: e.g. fewer index results than the rest. */ fade?: boolean;
-  /** Small note above the value (e.g. coverage "8/10"). */ note?: string;
-  /** For metrics that aren't scores (cost, speed): the level's Open Index score, so "best per model" means the model's best level, not its cheapest. */ pick?: number;
+  tip?: string[];
+  fade?: boolean;
+  note?: string;
+  pick?: number;
 }
 export interface BarSettings { vals: boolean; sort: "value" | "name" | "date"; log: boolean }
 export const levelText = (e: string) => (e === "default" ? "" : e === "none" ? "no reasoning" : e);
@@ -82,30 +86,32 @@ export function sortBars(bars: Bar[], better: "higher" | "lower", sort: BarSetti
   return v.sort((a, b) => (better === "higher" ? b.value - a.value : a.value - b.value));
 }
 
-/** Vertical bars, best first, value above, model name and reasoning level under each bar. Fixed height: nothing moves when the selection changes. */
-export function VBars({ bars: all, format, axis, height = 320, max: cap, log, vals = true, aria, svgRef, empty, scroll = false }: {
-  bars: Bar[]; /** Every bar, scrolling sideways when they don't fit; otherwise the best ones that fit. */ scroll?: boolean; format: (v: number) => string; axis?: (v: number) => string; height?: number; max?: number; log?: boolean; vals?: boolean; aria: string;
+/** Vertical SVG bars, clickable to model pages, with immediate SSR rendering (no blank-box flash). */
+export function VBars({ bars: all, format, axis, height = 310, max: cap, log, vals = true, aria, svgRef, empty, scroll = false }: {
+  bars: Bar[]; scroll?: boolean; format: (v: number) => string; axis?: (v: number) => string; height?: number; max?: number; log?: boolean; vals?: boolean; aria: string;
   svgRef?: React.RefObject<SVGSVGElement | null>; empty?: ReactNode;
 }) {
+  const router = useRouter();
   const labColor = useLabColor();
   const box = useRef<HTMLDivElement>(null);
-  const [w, setW] = useState(0);
+  const [measured, setMeasured] = useState(0);
   const hov = useHover();
   const [tip, setTip] = useState<{ x: number; y: number; b: Bar } | null>(null);
   useEffect(() => {
     const el = box.current; if (!el) return;
-    const ro = new ResizeObserver(([e]) => setW(Math.round(e.contentRect.width)));
+    const ro = new ResizeObserver(([e]) => setMeasured(Math.round(e.contentRect.width)));
     ro.observe(el); return () => ro.disconnect();
   }, []);
-  const color = labColor;
-  const left = 40, minBand = 54;
-  const bars = scroll || !w ? all : all.slice(0, Math.max(1, Math.floor((w - left) / minBand)));
+
+  const w = measured || (height <= 260 ? 520 : 860);
+  const left = 42, minBand = 58;
+  const bars = scroll ? all : all.slice(0, Math.max(1, Math.floor((w - left) / minBand)));
   const n = bars.length;
-  // Many bars scroll sideways inside the card instead of squeezing names together.
   const width = Math.max(w, left + n * minBand);
-  const band = n ? (width - left) / n : 0, bw = Math.min(56, band * 0.66);
-  const px = band < 64 ? 10.5 : 11.5;
-  const names = bars.map((b) => wrap(b.name, band - 6, px));
+  const band = n ? (width - left) / n : 0, bw = Math.min(54, band * 0.64);
+  const px = band < 68 ? 10.5 : 11.5;
+  const useCanvas = measured > 0;
+  const names = useMemo(() => bars.map((b) => wrap(b.name, band - 6, px, useCanvas)), [bars, band, px, useCanvas]);
   const anyLevel = bars.some((b) => levelText(b.effort));
   const lines = Math.max(1, ...names.map((l) => l.length));
   const anyNote = bars.some((b) => b.note);
@@ -121,21 +127,37 @@ export function VBars({ bars: all, format, axis, height = 320, max: cap, log, va
     : top + plot * (1 - (Math.max(0, v) - lo) / (max - lo || 1)));
   const ticks = useLog ? logTicks(lo, max) : linearTicks(max);
   const fmtAxis = axis ?? tickText;
+
   return (
     <div ref={box} className="oa-chart" style={{ height }} onMouseLeave={() => { setTip(null); setHover(null); }}>
-      {!n ? <div className="oa-chempty" style={{ height }}>{empty ?? "No model matches the selection."}</div> : w > 0 && (
-        <div className="oa-chscroll" style={{ overflowX: width > w ? "auto" : "hidden" }}>
-          <svg ref={svgRef} width={width} height={height} role="img" aria-label={aria} className="oa-svg" data-hov={hov && bars.some((b) => b.modelId === hov) ? "" : undefined}>
+      {!n ? <div className="oa-chempty" style={{ height }}>{empty ?? "No model matches the selection."}</div> : (
+        <div className="oa-chscroll" style={{ overflowX: measured && width > measured ? "auto" : "hidden" }}>
+          <svg
+            ref={svgRef}
+            width={measured ? width : "100%"}
+            height={height}
+            viewBox={`0 0 ${width} ${height}`}
+            role="img"
+            aria-label={aria}
+            className="oa-svg"
+            data-hov={hov && bars.some((b) => b.modelId === hov) ? "" : undefined}
+          >
             {ticks.map((t) => <g key={t}><line className="oa-grid" x1={left} x2={width} y1={y(t)} y2={y(t)} /><text className="oa-tick" x={left - 8} y={y(t) + 4} textAnchor="end">{fmtAxis(t)}</text></g>)}
             {bars.map((b, i) => {
               const cx = left + band * (i + 0.5), yv = y(b.value), on = hov === b.modelId;
               return (
-                <g key={b.key} className="oa-bar" data-on={on || undefined} data-fade={b.fade || undefined}
-                  onMouseEnter={(e) => { setHover(b.modelId); const r = box.current!.getBoundingClientRect(); setTip({ x: e.clientX - r.left, y: yv, b }); }}
-                  onMouseMove={(e) => { const r = box.current!.getBoundingClientRect(); setTip({ x: e.clientX - r.left, y: yv, b }); }}>
+                <g
+                  key={b.key}
+                  className="oa-bar oa-click"
+                  data-on={on || undefined}
+                  data-fade={b.fade || undefined}
+                  onClick={() => router.push(`/models/${b.modelId}`)}
+                  onMouseEnter={(e) => { setHover(b.modelId); const r = box.current?.getBoundingClientRect(); if (r) setTip({ x: e.clientX - r.left, y: yv, b }); }}
+                  onMouseMove={(e) => { const r = box.current?.getBoundingClientRect(); if (r) setTip({ x: e.clientX - r.left, y: yv, b }); }}
+                >
                   <rect x={cx - band / 2} y={0} width={band} height={height} fill="transparent" />
-                  <rect className="oa-barfill" x={cx - bw / 2} y={yv} width={bw} height={Math.max(1, y(lo) - yv)} rx={3} fill={color(b.labId)} />
-                  {vals && <text className="oa-val" x={cx} y={yv - 6} textAnchor="middle" style={{ fontSize: band < 44 ? 9.5 : 11.5 }}>{format(b.value)}</text>}
+                  <rect className="oa-barfill" x={cx - bw / 2} y={yv} width={bw} height={Math.max(1, y(lo) - yv)} rx={3} fill={labColor(b.labId)} />
+                  {vals && <text className="oa-val" x={cx} y={yv - 6} textAnchor="middle" style={{ fontSize: band < 48 ? 9.5 : 11.5 }}>{format(b.value)}</text>}
                   {b.note && <text className="oa-note" x={cx} y={yv - (vals ? 21 : 6)} textAnchor="middle">{b.note}</text>}
                   {names[i].map((l, k) => <text key={k} className="oa-name" x={cx} y={height - bottom + 16 + k * 14} textAnchor="middle" style={{ fontSize: px }}>{l}</text>)}
                   {levelText(b.effort) && <text className="oa-level" x={cx} y={height - bottom + 16 + names[i].length * 14} textAnchor="middle">{levelText(b.effort)}</text>}
@@ -145,48 +167,63 @@ export function VBars({ bars: all, format, axis, height = 320, max: cap, log, va
           </svg>
         </div>
       )}
-      {tip && <div className="oa-tip" style={{ left: Math.min(Math.max(8, tip.x + 12), Math.max(8, w - 220)), top: Math.max(4, tip.y - 10) }}>
-        <b>{tip.b.name}</b>{levelText(tip.b.effort) && <span> · {effortName(tip.b.effort)}</span>}
-        <div>{format(tip.b.value)}</div>
-        {tip.b.tip?.map((t) => <div key={t} className="oa-tipsub">{t}</div>)}
-      </div>}
+      {tip && (
+        <div className="oa-tip" style={{ left: Math.min(Math.max(8, tip.x + 12), Math.max(8, w - 220)), top: Math.max(4, tip.y - 10) }}>
+          <b>{tip.b.name}</b>{levelText(tip.b.effort) && <span> · {effortName(tip.b.effort)}</span>}
+          <div>{format(tip.b.value)}</div>
+          {tip.b.tip?.map((t) => <div key={t} className="oa-tipsub">{t}</div>)}
+        </div>
+      )}
     </div>
   );
 }
 
-/** Horizontal bars, names on the left: for long rankings such as Build your index. */
-export function HBars({ bars, format, max: cap, aria, svgRef, empty, rows: minRows = 0 }: { bars: Bar[]; format: (v: number) => string; max?: number; aria: string; svgRef?: React.RefObject<SVGSVGElement | null>; empty?: ReactNode;
-  /** Keep room for this many rows, so the page doesn't move when fewer models are selected. */ rows?: number }) {
+/** Horizontal SVG bars, clickable to model pages, with immediate SSR rendering. */
+export function HBars({ bars, format, max: cap, aria, svgRef, empty, rows: minRows = 0 }: {
+  bars: Bar[]; format: (v: number) => string; max?: number; aria: string; svgRef?: React.RefObject<SVGSVGElement | null>; empty?: ReactNode; rows?: number;
+}) {
+  const router = useRouter();
   const labColor = useLabColor();
   const box = useRef<HTMLDivElement>(null);
-  const [w, setW] = useState(0);
+  const [measured, setMeasured] = useState(0);
   const hov = useHover();
   useEffect(() => {
     const el = box.current; if (!el) return;
-    const ro = new ResizeObserver(([e]) => setW(Math.round(e.contentRect.width)));
+    const ro = new ResizeObserver(([e]) => setMeasured(Math.round(e.contentRect.width)));
     ro.observe(el); return () => ro.disconnect();
   }, []);
-  const row = 26, label = Math.min(220, Math.max(130, w * 0.24)), right = 56;
+  const w = measured || 760;
+  const row = 28, label = Math.min(220, Math.max(130, w * 0.25)), right = 58;
   const max = Math.min(cap ?? Infinity, niceMax(Math.max(0, ...bars.map((b) => b.value)) * 1.02));
   const x = (v: number) => label + (w - label - right) * (Math.max(0, v) / (max || 1));
   const height = Math.max(row, Math.max(bars.length, minRows) * row + 8);
   return (
     <div ref={box} className="oa-chart" style={{ minHeight: minRows ? height : undefined }} onMouseLeave={() => setHover(null)}>
-      {!bars.length && <div className="oa-chempty" style={{ height: minRows ? height : 160 }}>{empty ?? "No model matches the selection."}</div>}
-      {w > 0 && !!bars.length && <svg ref={svgRef} width={w} height={height} role="img" aria-label={aria} className="oa-svg" data-hov={hov && bars.some((b) => b.modelId === hov) ? "" : undefined}>
-        {bars.map((b, i) => {
-          const yy = 4 + i * row, on = hov === b.modelId, lvl = levelText(b.effort);
-          return (
-            <g key={b.key} className="oa-bar" data-on={on || undefined} onMouseEnter={() => setHover(b.modelId)}>
-              <title>{`${b.name}${lvl ? ` · ${effortName(b.effort)}` : ""}: ${format(b.value)}${b.tip?.length ? `\n${b.tip.join("\n")}` : ""}`}</title>
-              <rect x={0} y={yy} width={w} height={row} fill="transparent" />
-              <text className="oa-name" x={label - 10} y={yy + 17} textAnchor="end" style={{ fontSize: 12.5 }}>{fit(b.name, label - (lvl ? 70 : 16), 12.5)}{lvl && <tspan className="oa-level" dx={6}>{lvl}</tspan>}</text>
-              <rect className="oa-barfill" x={label} y={yy + 5} width={Math.max(1, x(b.value) - label)} height={row - 10} rx={3} fill={labColor(b.labId)} />
-              <text className="oa-val" x={x(b.value) + 6} y={yy + 17}>{format(b.value)}</text>
-            </g>
-          );
-        })}
-      </svg>}
+      {!bars.length ? <div className="oa-chempty" style={{ height: minRows ? height : 150 }}>{empty ?? "No model matches the selection."}</div> : (
+        <svg
+          ref={svgRef}
+          width={measured || "100%"}
+          height={height}
+          viewBox={`0 0 ${w} ${height}`}
+          role="img"
+          aria-label={aria}
+          className="oa-svg"
+          data-hov={hov && bars.some((b) => b.modelId === hov) ? "" : undefined}
+        >
+          {bars.map((b, i) => {
+            const yy = 4 + i * row, on = hov === b.modelId, lvl = levelText(b.effort);
+            return (
+              <g key={b.key} className="oa-bar oa-click" data-on={on || undefined} onMouseEnter={() => setHover(b.modelId)} onClick={() => router.push(`/models/${b.modelId}`)}>
+                <title>{`${b.name}${lvl ? ` · ${effortName(b.effort)}` : ""}: ${format(b.value)}${b.tip?.length ? `\n${b.tip.join("\n")}` : ""}`}</title>
+                <rect x={0} y={yy} width={w} height={row} fill="transparent" />
+                <text className="oa-name" x={label - 10} y={yy + 18} textAnchor="end" style={{ fontSize: 12.5 }}>{fit(b.name, label - (lvl ? 70 : 16), 12.5, measured > 0)}{lvl && <tspan className="oa-level" dx={6}>{lvl}</tspan>}</text>
+                <rect className="oa-barfill" x={label} y={yy + 6} width={Math.max(1, x(b.value) - label)} height={row - 12} rx={3} fill={labColor(b.labId)} />
+                <text className="oa-val" x={x(b.value) + 7} y={yy + 18}>{format(b.value)}</text>
+              </g>
+            );
+          })}
+        </svg>
+      )}
     </div>
   );
 }
@@ -198,14 +235,21 @@ function download(name: string, blob: Blob) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-/** The chart as a PNG: the SVG with its computed colours, on the card background, at 2×. */
+
 export function savePng(svg: SVGSVGElement | null, title: string) {
   if (!svg) return;
   const clone = svg.cloneNode(true) as SVGSVGElement;
   const src = svg.querySelectorAll("*"), dst = clone.querySelectorAll("*");
-  src.forEach((el, i) => { const cs = getComputedStyle(el), d = dst[i] as SVGElement; for (const p of ["fill", "stroke", "opacity", "font-size", "font-weight", "font-family", "stroke-dasharray", "fill-opacity"]) d.style.setProperty(p, cs.getPropertyValue(p)); });
-  const w = svg.width.baseVal.value, h = svg.height.baseVal.value, bg = getComputedStyle(svg.closest(".oa-card") ?? document.body).backgroundColor;
+  src.forEach((el, i) => {
+    const cs = getComputedStyle(el), d = dst[i] as SVGElement;
+    for (const p of ["fill", "stroke", "opacity", "font-size", "font-weight", "font-family", "stroke-dasharray", "fill-opacity"]) d.style.setProperty(p, cs.getPropertyValue(p));
+  });
+  const vb = svg.viewBox.baseVal;
+  const w = vb?.width || svg.clientWidth || 800, h = vb?.height || svg.clientHeight || 320;
+  const bg = getComputedStyle(svg.closest(".oa-card") ?? document.body).backgroundColor;
   clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  clone.setAttribute("width", String(w));
+  clone.setAttribute("height", String(h));
   const img = new Image();
   img.onload = () => {
     const c = document.createElement("canvas"); c.width = w * 2; c.height = (h + 40) * 2;
@@ -216,28 +260,39 @@ export function savePng(svg: SVGSVGElement | null, title: string) {
   };
   img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(clone))}`;
 }
+
 export function saveCsv(title: string, header: string[], rows: (string | number | undefined)[][]) {
   const cell = (v: string | number | undefined) => (v == null ? "" : /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
   download(`${slug(title)}.csv`, new Blob([[header, ...rows].map((r) => r.map(cell).join(",")).join("\n")], { type: "text/csv" }));
 }
 
-/* ---------- card ---------- */
-function Settings({ title, settings, onChange, canLog, defaults, sortBest }: { title: string; settings: BarSettings; onChange: (s: BarSettings) => void; canLog: boolean; defaults: BarSettings; sortBest: string }) {
+/* ---------- card & settings ---------- */
+export function Settings({ title, settings, onChange, canLog, defaults, sortBest }: {
+  title: string; settings: BarSettings; onChange: (s: BarSettings) => void; canLog: boolean; defaults: BarSettings; sortBest: string;
+}) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   useLightDismiss(root, useCallback(() => setOpen(false), []));
+  useEffect(() => {
+    if (!open) return;
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [open]);
   const seg = <T extends string | boolean>(value: T, opts: [T, string, string][], set: (v: T) => void, label: string) =>
     <div className="oa-seg" role="group" aria-label={label}>{opts.map(([v, n, t]) => <button key={String(v)} type="button" aria-pressed={value === v} title={t} onClick={() => set(v)}>{n}</button>)}</div>;
   return (
     <div ref={root} className="oa-pwrap">
-      <button type="button" className="oa-ibtn sm" aria-expanded={open} aria-label={`${title} settings`} title="Chart settings: values, sort, scale" onClick={() => setOpen(!open)}><IconAdjustmentsHorizontal size={16} stroke={1.6} /></button>
-      {open && <div className="oa-menu oa-settings" role="dialog" aria-label={`${title} settings`}>
-        <div className="oa-mhead"><b>{title}</b><span>Only this chart. Hover a setting for what it does.</span></div>
-        <div className="oa-srow" title="Print the number above each bar."><span>Values on bars<small>Print the number above each bar.</small></span>{seg(settings.vals, [[true, "On", "Show the numbers"], [false, "Off", "Hide the numbers"]], (v) => onChange({ ...settings, vals: v }), "Values on bars")}</div>
-        <div className="oa-srow" title="Order of the bars."><span>Sort<small>Order of the bars.</small></span>{seg(settings.sort, [["value", sortBest, "By the chart's value"], ["name", "A–Z", "By model name"], ["date", "Newest", "By release date"]], (v) => onChange({ ...settings, sort: v }), "Sort")}</div>
-        {canLog && <div className="oa-srow" title="Log spreads values that differ a lot, like $0.01 and $5, or 1 s and 600 s."><span>Scale<small>Log spreads values that differ a lot.</small></span>{seg(settings.log, [[false, "Linear", "Even steps"], [true, "Log", "Each step is ×10"]], (v) => onChange({ ...settings, log: v }), "Scale")}</div>}
-        <div className="oa-mfoot"><button type="button" className="oa-btn sm" onClick={() => onChange(defaults)} title="Back to this chart's defaults"><IconRotate size={14} stroke={1.7} aria-hidden="true" />Reset this chart</button></div>
-      </div>}
+      <button type="button" className="oa-ibtn sm" aria-expanded={open} aria-label={`${title} settings`} title="Chart settings" onClick={() => setOpen(!open)}><IconAdjustmentsHorizontal size={16} stroke={1.6} /></button>
+      {open && (
+        <div className="oa-menu oa-settings" role="dialog" aria-label={`${title} settings`}>
+          <div className="oa-mhead"><b>{title}</b><span>Settings for this chart only.</span></div>
+          <div className="oa-srow"><span>Values<small>Show numbers above bars.</small></span>{seg(settings.vals, [[true, "On", "Show values"], [false, "Off", "Hide values"]], (v) => onChange({ ...settings, vals: v }), "Values on bars")}</div>
+          <div className="oa-srow"><span>Sort<small>Bar order.</small></span>{seg(settings.sort, [["value", sortBest, "By value"], ["name", "A-Z", "By model name"], ["date", "Newest", "By release date"]], (v) => onChange({ ...settings, sort: v }), "Sort")}</div>
+          {canLog && <div className="oa-srow"><span>Scale<small>Log spreads wide ranges.</small></span>{seg(settings.log, [[false, "Linear", "Even steps"], [true, "Log", "x10 steps"]], (v) => onChange({ ...settings, log: v }), "Scale")}</div>}
+          <div className="oa-mfoot"><button type="button" className="oa-btn sm" onClick={() => onChange(defaults)}><IconRotate size={14} stroke={1.7} aria-hidden="true" />Reset</button></div>
+        </div>
+      )}
     </div>
   );
 }
@@ -246,7 +301,6 @@ export function Info({ text }: { text: string }) {
   return <span className="oa-info" tabIndex={0} aria-label={text} data-tip={text}><IconInfoCircle size={14} stroke={1.7} aria-hidden="true" /></span>;
 }
 
-/** A chart card: title, one short line, an (i) for the rest, and the toolbar (models, link, image, data, settings). */
 export function ChartCard({ id, title, desc, info, extra, models = true, onPng, onCsv, settings, children, small }: {
   id?: string; title: ReactNode; desc?: ReactNode; info?: string; extra?: ReactNode; models?: boolean; small?: boolean;
   onPng?: () => void; onCsv?: () => void; settings?: ReactNode; children: ReactNode;
@@ -263,11 +317,13 @@ export function ChartCard({ id, title, desc, info, extra, models = true, onPng, 
         <div className="oa-ctools">
           {extra}
           {models && <ModelsButton />}
-          {!small && <span className="oa-tbar">
-            {id && <button type="button" className="oa-ibtn sm" onClick={link} title={copied ? "Link copied" : "Copy a link to this chart"} aria-label="Copy a link to this chart"><IconLink size={16} stroke={1.6} /></button>}
-            {onPng && <button type="button" className="oa-ibtn sm" onClick={onPng} title="Download as image (PNG)" aria-label="Download as image"><IconPhoto size={16} stroke={1.6} /></button>}
-            {onCsv && <button type="button" className="oa-ibtn sm" onClick={onCsv} title="Download the data (CSV)" aria-label="Download the data"><IconTable size={16} stroke={1.6} /></button>}
-          </span>}
+          {!small && (
+            <span className="oa-tbar">
+              {id && <button type="button" className="oa-ibtn sm" onClick={link} title={copied ? "Link copied" : "Copy link"} aria-label="Copy link"><IconLink size={16} stroke={1.6} /></button>}
+              {onPng && <button type="button" className="oa-ibtn sm" onClick={onPng} title="Download PNG" aria-label="Download PNG"><IconPhoto size={16} stroke={1.6} /></button>}
+              {onCsv && <button type="button" className="oa-ibtn sm" onClick={onCsv} title="Download CSV" aria-label="Download CSV"><IconTable size={16} stroke={1.6} /></button>}
+            </span>
+          )}
           {settings}
         </div>
       </div>
@@ -277,7 +333,6 @@ export function ChartCard({ id, title, desc, info, extra, models = true, onPng, 
   );
 }
 
-/** Rows → bars under the shared selection: the right models and levels, best first, top 12 unless "All" is on. */
 export function useBars(all: Bar[], better: "higher" | "lower", opts: { limit?: number; settings: BarSettings }) {
   const sel = useSelection();
   return useMemo(() => {
@@ -287,7 +342,6 @@ export function useBars(all: Bar[], better: "higher" | "lower", opts: { limit?: 
   }, [all, better, sel, opts.limit, opts.settings.sort]);
 }
 
-/** A complete bar chart card under the shared selection. */
 export function BarCard({ id, title, desc, info, rows, better, format, axis, height, max, logDefault = false, canLog = false, small, limit, valueName = "Value", extra, empty, models = true }: {
   id?: string; models?: boolean; title: string; desc?: ReactNode; info?: string; rows: Bar[]; better: "higher" | "lower"; format: (v: number) => string; axis?: (v: number) => string;
   height?: number; max?: number; logDefault?: boolean; canLog?: boolean; small?: boolean; limit?: number; valueName?: string; extra?: ReactNode; empty?: ReactNode;
@@ -298,11 +352,13 @@ export function BarCard({ id, title, desc, info, rows, better, format, axis, hei
   const sel = useSelection();
   const { bars } = useBars(rows, better, { limit, settings });
   return (
-    <ChartCard id={id} title={title} desc={desc} info={info} small={small} extra={extra} models={models}
+    <ChartCard
+      id={id} title={title} desc={desc} info={info} small={small} extra={extra} models={models}
       onPng={() => savePng(svg.current, title)}
       onCsv={() => saveCsv(title, ["rank", "model", "reasoning level", valueName], bars.map((b, i) => [i + 1, b.name, b.effort, b.value]))}
-      settings={<Settings title={title} settings={settings} onChange={setSettings} canLog={canLog} defaults={defaults} sortBest={better === "higher" ? "Best first" : "Lowest first"} />}>
-      <VBars bars={bars} format={format} axis={axis} height={height ?? (small ? 260 : 320)} max={max} log={canLog && settings.log} vals={settings.vals} aria={`${title}, ${bars.length} models`} svgRef={svg} empty={empty} scroll={!small && sel.bars === "all"} />
+      settings={<Settings title={title} settings={settings} onChange={setSettings} canLog={canLog} defaults={defaults} sortBest={better === "higher" ? "Best first" : "Lowest first"} />}
+    >
+      <VBars bars={bars} format={format} axis={axis} height={height ?? (small ? 250 : 310)} max={max} log={canLog && settings.log} vals={settings.vals} aria={`${title}, ${bars.length} models`} svgRef={svg} empty={empty} scroll={!small && sel.bars === "all"} />
     </ChartCard>
   );
 }

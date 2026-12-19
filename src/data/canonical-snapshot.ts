@@ -1,5 +1,7 @@
 import { normalizeLabel } from "./normalize";
 import { isBaselineVariant } from "./variant-identity";
+import { withFamilies } from "./benchmark-families";
+import { chainVersions } from "./benchmark-versions";
 import type { Snapshot, Variant } from "./types";
 
 /** Repair the source-scoped alias regression in both old snapshots and new scrape output.
@@ -7,13 +9,21 @@ import type { Snapshot, Variant } from "./types";
  * Unknown configurations and conflicting same-benchmark measurements remain separate.
  */
 export function canonicalizeSnapshot(snapshot: Snapshot): Snapshot {
+  snapshot = splitEmber(snapshot);
   // Older AA snapshots may have matched the base model inside a derived release's
   // description. Repair those identities before merging ordinary source aliases.
   const repairs = new Map<string, string>();
   const models = [...snapshot.models ?? []];
   const inputVariants = snapshot.variants.map(v => {
     const source = v.sourceModel;
-    if (!source?.url.startsWith("https://artificialanalysis.ai/") || !/\bbased\s+on\b/i.test(source.name)) return v;
+    if (!source?.url.startsWith("https://artificialanalysis.ai/")) return v;
+    // AA's first Persistent results were kept as a source-scoped default. Move only that exact setting.
+    if (v.effort === "default" && source.slug.endsWith("-persistent") && isBaselineVariant(v.modelId, "persistent", source.slug, source.name)) {
+      const id = v.modelId + "@persistent";
+      repairs.set(v.id, id);
+      return { ...v, id, effort: "persistent" as const, configuration: undefined, aliases: [...new Set([...v.aliases ?? [], v.id])] };
+    }
+    if (!/\bbased\s+on\b/i.test(source.name)) return v;
     const n = normalizeLabel(source.name, v.effort);
     const modelId = n.ok ? n.modelId : `aa-${source.slug}`;
     if (modelId === v.modelId) return v;
@@ -31,7 +41,7 @@ export function canonicalizeSnapshot(snapshot: Snapshot): Snapshot {
   });
   const repaired = (id: string) => repairs.get(id) ?? id;
   snapshot = { ...snapshot, models, variants: inputVariants,
-    observations: snapshot.observations.map(o => ({ ...o, variantId: repaired(o.variantId) })),
+    observations: snapshot.observations.map(o => { const id = repaired(o.variantId); return id === o.variantId ? o : { ...o, variantId: id }; }),
     series: snapshot.series.map(s => ({ ...s, variantId: repaired(s.variantId) })),
     ...(snapshot.estimates ? { estimates: snapshot.estimates.map(e => ({ ...e, variantId: repaired(e.variantId), ...(e.sourceVariantId ? { sourceVariantId: repaired(e.sourceVariantId) } : {}) })) } : {}),
   };
@@ -39,10 +49,18 @@ export function canonicalizeSnapshot(snapshot: Snapshot): Snapshot {
     v.sourceModel && isBaselineVariant(v.modelId, v.effort, v.sourceModel.slug, v.sourceModel.name)
       ? `${v.modelId}@${v.effort}` : v.id,
   ]));
+  // Only an id that several source ids merge into can conflict; the rest need no comparing.
+  const firstSource = new Map<string, string>(), merging = new Set<string>();
+  for (const o of snapshot.observations) {
+    const target = proposed.get(o.variantId) ?? o.variantId, first = firstSource.get(target);
+    if (first === undefined) firstSource.set(target, o.variantId);
+    else if (first !== o.variantId) merging.add(target);
+  }
   const measurements = new Map<string, { variantId: string; signature: string }>();
   const ambiguous = new Set<string>();
   for (const o of snapshot.observations) {
     const target = proposed.get(o.variantId) ?? o.variantId;
+    if (!merging.has(target)) continue;
     const key = JSON.stringify([o.benchmarkId, target, o.harness ?? ""]);
     const signature = JSON.stringify([o.value, o.sourceModelId, o.costUsd, o.durationSec, o.outputTokens, o.steps]);
     const previous = measurements.get(key);
@@ -74,8 +92,51 @@ export function canonicalizeSnapshot(snapshot: Snapshot): Snapshot {
     };
   }).sort((a, b) => a.id.localeCompare(b.id));
   const remap = (id: string) => ids.get(id) ?? id;
-  return { ...snapshot, variants,
-    observations: snapshot.observations.map(o => ({ ...o, variantId: remap(o.variantId) })),
+  return { ...snapshot, variants, ...(snapshot.benchmarks ? { benchmarks: withFamilies(chainVersions(snapshot.benchmarks)) } : {}),
+    observations: snapshot.observations.map(o => { const id = remap(o.variantId); return id === o.variantId ? o : { ...o, variantId: id }; }),
+    series: snapshot.series.map(s => ({ ...s, variantId: remap(s.variantId) })),
+    ...(snapshot.estimates ? { estimates: snapshot.estimates.map(e => ({ ...e, variantId: remap(e.variantId), ...(e.sourceVariantId ? { sourceVariantId: remap(e.sourceVariantId) } : {}) })) } : {}),
+  };
+}
+// Older scrapes discarded Ember's version before grouping by effort. A shared
+// effort can contain both releases, so only move rows carrying release evidence.
+function splitEmber(snapshot: Snapshot): Snapshot {
+  const old = "aa-muse-ember", current = "muse-ember-1.1", stub = "vals-model-eb5c6fca6aff";
+  const version = /\bember[ ._-]1[ ._-]1(?!\d)/i;
+  const original = snapshot.models?.find(m => m.id === old);
+  if (!original || snapshot.models.some(m => m.id === current)) return snapshot;
+  const variants = new Map(snapshot.variants.map(v => [v.id, v]));
+  const moved = new Map<string, string>();
+  for (const v of snapshot.variants) {
+    if (v.modelId !== old && v.modelId !== stub) continue;
+    const source = v.sourceModel;
+    if (v.modelId !== stub && !(source && (version.test(source.slug) || version.test(source.name)))) continue;
+    const id = current + "@" + v.effort;
+    variants.delete(v.id);
+    moved.set(v.id, id);
+    const previous = variants.get(id);
+    const sources = [...previous?.sourceModels ?? [], ...v.sourceModels ?? [], ...source ? [source] : []];
+    variants.set(id, { ...v, id, modelId: current, configuration: undefined, sourceModel: previous?.sourceModel ?? source,
+      sourceModels: sources, aliases: [...previous?.aliases ?? [], ...v.aliases ?? [], v.id] });
+  }
+  const remap = (id: string) => moved.get(id) ?? id;
+  const observations = snapshot.observations.map(o => {
+    if (moved.has(o.variantId)) return { ...o, variantId: remap(o.variantId) };
+    if (!o.variantId.startsWith(old + "@")) return o;
+    const v = variants.get(o.variantId);
+    // GameFeel's partial RE run is explicitly named in the original leaderboard CSV.
+    const partial = o.benchmarkId === "gamefeel-re-v1.5.3" && v?.effort === "high" && o.note?.includes("Partial RE run");
+    if (!v || !(partial || [o.sourceModelId, o.note, o.details?.sourceRow, o.sourceUrl].some(s => typeof s === "string" && version.test(s)))) return o;
+    const id = current + "@" + v.effort;
+    if (!variants.has(id)) variants.set(id, { id, modelId: current, effort: v.effort });
+    return { ...o, variantId: id };
+  });
+  if (variants.size === snapshot.variants.length && !moved.size) return snapshot;
+  const models = snapshot.models.filter(m => m.id !== stub).map(m => m.id === old
+    ? { ...m, aliases: m.aliases.filter(a => !version.test(a)) } : m);
+  models.push({ id: current, name: "Muse Ember 1.1", labId: "meta", kind: "llm", reasoning: true, releaseDate: "2026-12-08",
+    openWeights: false, aliases: [...new Set(["muse ember 1.1", ...original.aliases.filter(a => version.test(a))])] });
+  return { ...snapshot, models, variants: [...variants.values()], observations,
     series: snapshot.series.map(s => ({ ...s, variantId: remap(s.variantId) })),
     ...(snapshot.estimates ? { estimates: snapshot.estimates.map(e => ({ ...e, variantId: remap(e.variantId), ...(e.sourceVariantId ? { sourceVariantId: remap(e.sourceVariantId) } : {}) })) } : {}),
   };

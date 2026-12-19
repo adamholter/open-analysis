@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Observation, Snapshot } from "./types";
-import { taskMetricData, taskMetricOptions } from "./task-metrics";
+import { costSourceOf, defaultCostSource, taskMetricData, taskMetricOptions } from "./task-metrics";
 import { computeIndex, defaultConfig } from "../engine";
 import { decodeIndex, encodeIndex } from "../lib/url";
 import { metricPanels } from "../lib/metrics";
@@ -23,7 +23,8 @@ const snapshot: Snapshot = {
 const config = { ...defaultConfig(snapshot), weights: { "aa-intelligence-index-v4": 1 }, strictness: 0, variants: "all" as const, releasedAfter: "" };
 
 describe("task metric sources", () => {
-  it.each(["deepswe-1.1", "frontierswe-v2"] as const)("uses only %s measurements and preserves selections", (source) => {
+  it("uses only the picked source's measurements and preserves selections", () => {
+    const source = "deepswe-1.1" as const;
     const s = { ...snapshot, observations: [...snapshot.observations,
       obs(source, "a@high", 80, { costUsd: 6, durationSec: 900 }),
       obs("deepswe-1", "b@high", 70, { costUsd: 100, durationSec: 500 }),
@@ -42,9 +43,27 @@ describe("task metric sources", () => {
   });
   it("counts unique models separately by metric, ignoring invalid data", () => {
     const s = { ...snapshot, observations: [...snapshot.observations, obs("terminalbench-4", "b@high", 60, { costUsd: NaN, durationSec: -1 })] };
-    expect(taskMetricOptions(s, "cost").map((x) => x.modelCount)).toEqual([2, 1, 0, 0]);
+    expect(taskMetricOptions(s, "cost").map((x) => x.modelCount)).toEqual([2, 1, 0, 0, 0]);
     expect(taskMetricData(s, "terminalbench-4", "time").modelCount).toBe(1);
     expect(taskMetricData(s, "terminalbench-4", "time").get("a@low")).toBeUndefined();
+  });
+  it("reads T3 Code's cost per effort from its ClickHouse rows once they are priced, and the usage rows before", () => {
+    const turnTime = { ...snapshot.benchmarks[0], id: "t3-turn-time" };
+    const usage = obs("t3-usage-share", "a@high", 12, { costUsd: 0.6, durationSec: 300 });
+    const unpriced = { ...snapshot, benchmarks: [...snapshot.benchmarks, turnTime], observations: [...snapshot.observations, usage, obs("t3-turn-time", "a@low", 2, { durationSec: 120 })] };
+    expect(taskMetricData(unpriced, "t3-code", "cost").get("a@high")?.value).toBe(0.6);
+    expect(taskMetricData(unpriced, "t3-code", "time").get("a@low")?.value).toBe(120);
+    const priced = { ...unpriced, observations: [...snapshot.observations, usage, obs("t3-turn-time", "a@low", 2, { durationSec: 120, costUsd: 0.25 }), obs("t3-turn-time", "b@high", 3, { durationSec: 200, costUsd: 0.4 })] };
+    expect(taskMetricData(priced, "t3-code", "cost").get("a@low")?.value).toBe(0.25);
+    expect(taskMetricData(priced, "t3-code", "cost").get("a@high")).toBeUndefined();
+    expect(taskMetricData(priced, "t3-code", "cost").modelCount).toBe(2);
+  });
+  it("reads Terminal-Bench 4.1's trials once the snapshot has them, and 4.0's before", () => {
+    const tb41 = { ...snapshot.benchmarks[0], id: "terminalbench-4.1" };
+    const s = { ...snapshot, benchmarks: [...snapshot.benchmarks, tb41], observations: [...snapshot.observations, obs("terminalbench-4.1", "b@high", 61, { costUsd: 5, durationSec: 700 })] };
+    expect(taskMetricData(s, "terminalbench-4", "cost").get("b@high")?.value).toBe(5);
+    expect(taskMetricData(s, "terminalbench-4", "cost").get("a@high")).toBeUndefined();
+    expect(taskMetricData(snapshot, "terminalbench-4", "cost").get("a@high")?.value).toBe(8);
   });
   it("preserves the selected harness and exact effort without source fallback", () => {
     const data = taskMetricData(snapshot, "terminalbench-4", "cost");
@@ -90,5 +109,36 @@ describe("task metric sources", () => {
     expect(restored.timeSource ?? "aa").toBe("aa");
     expect(decodeIndex(encodeIndex(config) + "|costsrc=bad|timesrc=bad", "test")?.costSource).toBeUndefined();
     expect(decodeIndex(encodeIndex({ ...config, timeSource: "terminalbench-4" }), "test")?.timeSource).toBe("terminalbench-4");
+  });
+  it("defaults cost per task to T3 Code once its per-effort costs cover 5 models, and keeps an explicit pick, AA included", () => {
+    const turnTime = { ...snapshot.benchmarks[0], id: "t3-turn-time" };
+    const rows = ["a@high", "b@high", "c@high", "d@high", "e@high"].map((v, i) => obs("t3-turn-time", v, 2, { durationSec: 120, costUsd: 0.5 + i }));
+    const variants = [...snapshot.variants, ...["c", "d", "e"].map((m) => ({ ...snapshot.variants[0], id: `${m}@high`, modelId: m }))];
+    const models = [...snapshot.models, ...["c", "d", "e"].map((id) => ({ ...snapshot.models[0], id, name: id }))];
+    const t3 = { ...snapshot, benchmarks: [...snapshot.benchmarks, turnTime], models, variants, observations: [...snapshot.observations, ...rows] };
+    expect(defaultCostSource(t3)).toBe("t3-code");
+    expect(costSourceOf(t3, "aa")).toBe("aa");
+    // Too few models, or a snapshot from before the per-effort costs: Artificial Analysis.
+    const few = { ...t3, observations: [...snapshot.observations, ...rows.slice(0, 4)] };
+    expect(defaultCostSource(few)).toBe("aa");
+    const unpriced = { ...t3, observations: [...snapshot.observations, ...rows.map((o) => ({ ...o, costUsd: undefined }))] };
+    expect(defaultCostSource(unpriced)).toBe("aa");
+    expect(defaultCostSource(snapshot)).toBe("aa");
+    // The engine prices cost per task from the default source.
+    const cfg = { ...config, costBasis: "api" as const };
+    expect(computeIndex(t3, cfg).ranked.find((r) => r.variant.id === "a@high")?.costUsd).toBe(0.5);
+    expect(computeIndex(t3, { ...cfg, costSource: "aa" }).ranked.find((r) => r.variant.id === "a@high")?.costUsd).toBe(0.1);
+    // An explicit AA pick survives a link, so it is not swapped for the new default.
+    expect(decodeIndex(encodeIndex({ ...cfg, costSource: "aa" }), "test")?.costSource).toBe("aa");
+    // A lineup T3 Code barely covers reads AA when no source was chosen: T3's only row for f is effort-unstated (`f@default`), which never
+    // matches the f@high the view ranks, so T3 alone would draw an empty cost and time chart (request k57fd774).
+    const f = { ...t3, models: [...models, { ...snapshot.models[0], id: "f", name: "f" }], variants: [...variants, { ...snapshot.variants[0], id: "f@high", modelId: "f" }, { ...snapshot.variants[0], id: "f@default", modelId: "f", effort: "default" as const }],
+      observations: [...t3.observations, obs("aa-intelligence-index-v4", "f@high", 60, { details: { estimatedDecodeSecondsPerTask: 40 } }), obs("aa-cost-per-task-index", "f@high", 0.3), obs("t3-turn-time", "f@default", 2, { durationSec: 90, costUsd: 9 })] };
+    const onlyF = computeIndex(f, { ...cfg, onlyModels: ["f"] });
+    expect([onlyF.costSource, onlyF.timeSource, onlyF.ranked.map((r) => [r.variant.id, r.costUsd])]).toEqual(["aa", "aa", [["f@high", 0.3]]]);
+    const pickedT3 = computeIndex(f, { ...cfg, onlyModels: ["f"], costSource: "t3-code", timeSource: "t3-code" });
+    expect([pickedT3.costSource, pickedT3.timeSource, pickedT3.ranked[0].costUsd]).toEqual(["t3-code", "t3-code", undefined]);
+    // A view T3 covers as well as AA keeps T3 (here AA has costs for a and b only).
+    expect(computeIndex(f, cfg).costSource).toBe("t3-code");
   });
 });

@@ -1,13 +1,14 @@
 # Open Analysis
 
-Open-source AI model rankings. One fixed index, built from independent public benchmarks plus community benchmarks anyone can add by pull request.
+Open-source AI model rankings. One fixed index built from independent public benchmarks plus community benchmarks anyone can add by pull request.
 
-- **Overview**: the Open Index, Build your own index (pick benchmarks and weights), capability indexes, cost per task and the cost Pareto, speed, every benchmark as a card, community benchmarks.
-- **Models**, **Benchmarks**, **Compare**: every result, linked to where it was published.
-- One model picker for every chart on a page; the selection lives in the URL.
-- **Community benchmarks**: a folder in `community/` with `benchmark.json` and `results.csv`. See [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Overview**: the Open Index (upright ranking columns with lab logos), cost and time per task (API list prices and subscription plans), output speed and latency, 12 capability indexes, custom index builder, public benchmark cards, and community benchmarks.
+- **Models**: lab sidebar directory with open-weights filtering, cost comparison, and side-by-side model selection.
+- **Benchmarks**: category directory with verified public/partial/private test-set facts, version history, and sub-board switching.
+- **Compare**: side-by-side capability radar, key numbers, and largest benchmark gaps.
+- **Community benchmarks**: one folder in `community/` with `benchmark.json` and `results.csv`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Want your own weights instead of ours? Use [Priors](https://mypriors.com), which shares this engine.
+Want personal weights, onboarding, and hosted profile pages? Use [Priors](https://mypriors.com), which shares the data contract, scrapers, lab logos, and ranking engine.
 
 ## Run it
 
@@ -18,19 +19,12 @@ npm ci
 npm run dev    # http://localhost:48760
 ```
 
-The included snapshot lets you run the app without API keys. Refresh it with `npm run data`.
-
-## How the data flows
-
-1. Public benchmarks are scraped by [Priors](https://github.com/adamholter/priors) every two hours (`config/upstream.json` points at its latest snapshot).
-2. `scripts/build-data.ts` drops any sources listed in `excludeSources` (none by default), then merges `community/*`.
-3. The site is statically generated from `data/snapshot.json.gz`. The index weights are in `open-index.json`.
+Refresh the snapshot and static JSON splits from Priors with `npm run data`.
 
 ## Layout
 
-- `open-index.json`: index components and weights. `config/task-access.json`: which benchmarks publish their tasks.
-- `community/<id>/`: community benchmarks.
-- `src/data/community.ts`: community schema, model matching and merge (tests alongside).
-- `src/engine/`, `src/data/{types,normalize,...}.ts`: shared with Priors. Change them there first.
-- `src/lib/data.ts`: snapshot, per-model and per-benchmark queries. `src/lib/views.ts`: index views, the model catalog (`catalog()`), benchmark charts and the score table. `src/lib/bars.ts`: those as plain chart rows for the pages.
-- `src/components/oa/`: everything on screen. `Shell` (zinc theme, light/dark/system), `Selection` + `ModelPicker` (the shared, URL-backed model selection), `Bars`/`Scatter`/`Radar` (SVG charts with hover, export, settings), `Home`, `BenchList`, `ModelsTable`, `Compare`, `GlobalSearch`.
+- `open-index.json`: fixed Open Index components and weights.
+- `community/<id>/`: community benchmarks (`src/data/community.ts` validates and merges them).
+- `src/engine/`, `src/data/`, `public/logos/`: synced from [Priors](https://github.com/adamholter/priors).
+- `src/lib/{data,views,bars,client-data}.ts`: O(1) indexed snapshot queries, view builders, and on-demand static JSON loaders (`public/data/*.json`).
+- `src/components/oa/`: Zinc light/dark UI, `RankColumns`, `LabLogo`, `Bars`, `Scatter`, `Radar`, `ModelPicker`, `ModelsTable`, `ModelDetail`, `BenchDirectory`, `Compare`, `GlobalSearch`.
