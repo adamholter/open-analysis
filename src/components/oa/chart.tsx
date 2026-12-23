@@ -47,8 +47,13 @@ function download(name: string, blob: Blob) {
   a.href = URL.createObjectURL(blob); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
+/** Text that starts like a formula gets a leading quote, so a spreadsheet shows it instead of running it. */
+const cell = (v: string | number | undefined) => {
+  if (v == null || typeof v === "number") return String(v ?? "");
+  const t = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+  return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+};
 export function saveCsv(title: string, header: string[], rows: (string | number | undefined)[][]) {
-  const cell = (v: string | number | undefined) => (v == null ? "" : /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
   download(`${slug(title)}.csv`, new Blob([[header, ...rows].map((r) => r.map(cell).join(",")).join("\n")], { type: "text/csv" }));
 }
 /** A 2x PNG with the title on top; `draw` paints below it in the page's own colors. */

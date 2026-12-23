@@ -29,7 +29,7 @@ const Row = z.object({
   score: z.coerce.number().refine(Number.isFinite, "score must be a number"),
   cost_usd: z.coerce.number().nonnegative().optional(),
   duration_sec: z.coerce.number().nonnegative().optional(),
-  harness: z.string().optional(),
+  harness: z.string().max(80).optional(),
   source_url: z.url().optional(),
 });
 
