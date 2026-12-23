@@ -282,7 +282,7 @@ export function modelDetail(modelId: string) {
     })
     .sort((a, b) => (a.rank?.[0] ?? 9999) - (b.rank?.[0] ?? 9999) || (b.rank?.[1] ?? 0) - (a.rank?.[1] ?? 0));
 
-  // Best and weakest at: current score benchmarks with at least 15 models. Among equal places the better benchmark goes first; joke benchmarks score 0 and stay out.
+  // Best and weakest at: current score benchmarks with at least 15 models. Among equal places the better benchmark goes first; joke benchmarks score 0 and stay out, and a benchmark two sites publish counts once.
   const quality = qualityScores(), worth = (id: string) => quality.get(id) ?? 0;
   const highlightable: ModelHighlightRow[] = results
     .filter((r) => !r.superseded && worth(r.benchmarkId) > 0 && r.rank && r.rank[1] >= 15 && ["percent", "score", "elo"].includes(r.unit) && !["composite", "cost", "speed", "reliability", "other"].includes(r.categories[0]))
@@ -291,9 +291,10 @@ export function modelDetail(modelId: string) {
       const pct = of > 1 ? Math.max(0, Math.min(100, Math.round(100 * (1 - (rk - 1) / (of - 1))))) : 100;
       return { benchmarkId: r.benchmarkId, name: r.name, effort: r.effort, value: r.value, unit: r.unit, rank: rk, of, pct };
     });
-  const bestAt = highlightable.slice().sort((a, b) => a.rank - b.rank || worth(b.benchmarkId) - worth(a.benchmarkId)).slice(0, 6);
-  const bestIds = new Set(bestAt.map((x) => x.benchmarkId));
-  const weakestAt = highlightable.filter((x) => !bestIds.has(x.benchmarkId)).sort((a, b) => a.pct - b.pct || worth(b.benchmarkId) - worth(a.benchmarkId)).slice(0, 6);
+  const once = (rows: ModelHighlightRow[]) => rows.filter((r, i) => rows.findIndex((x) => x.name === r.name) === i).slice(0, 6);
+  const bestAt = once(highlightable.slice().sort((a, b) => a.rank - b.rank || worth(b.benchmarkId) - worth(a.benchmarkId)));
+  const bestNames = new Set(bestAt.map((x) => x.name));
+  const weakestAt = once(highlightable.filter((x) => !bestNames.has(x.name)).sort((a, b) => a.pct - b.pct || worth(b.benchmarkId) - worth(a.benchmarkId)));
 
   const { axes, byModel, ranks, median } = capabilityScores();
   const lab = labsById.get(model.labId);

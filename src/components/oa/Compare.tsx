@@ -62,7 +62,7 @@ export function Compare({ axes, caps, starters }: { axes: { id: string; name: st
       if (have < 2 || (shared && have < at.length)) return [];
       const norm = normalizer(b), on = cells.flatMap((c) => (c ? [norm(c[1])] : []));
       return [{ b, cells, gap: Math.max(...on) - Math.min(...on) }];
-    }).sort((a, b) => b.gap - a.gap);
+    }).sort((a, b) => b.gap - a.gap).filter((d, i, all) => all.findIndex((x) => x.b.name === d.b.name) === i);
   }, [scores, ms, slot, cat, shared]);
   const cats = useMemo(() => [...new Set(scores.map((b) => b.category))].sort((a, b) => categoryLabel(a).localeCompare(categoryLabel(b))), [scores]);
   if (!catalog || !ms.length) return <div className="oa-none page" />;
