@@ -1,150 +1,93 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { IconAdjustmentsHorizontal, IconRotate } from "@tabler/icons-react";
-import { useLabColor } from "./palette";
-import { useLightDismiss } from "@/lib/useLightDismiss";
-import { useSelection } from "./Selection";
-import { effortName } from "./ModelPicker";
-import { ChartCard, levelText, linearTicks, logTicks, niceMax, saveCsv, savePng, setHover, tickText, useHover } from "./Bars";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { labColor } from "@/lib/lab-colors";
+import { levelName, levelText, linearTicks, logTicks, setHover, useHover } from "./chart";
 
-export interface Point { key: string; modelId: string; name: string; labId: string; effort: string; releaseDate?: string; x: number; y: number }
-interface ScatterSettings { names: boolean; frontier: boolean; log: boolean }
+export interface Point { key: string; modelId: string; name: string; labId: string; effort: string; x: number; y: number; tone?: number }
+interface Box { x: number; y: number; w: number; h: number }
+interface Label { x: number; y: number; anchor: "start" | "end" | "middle"; text: string }
 
+/** The points nothing beats: no other is both cheaper (or faster) and better. */
 export function frontier(pts: Point[]) {
   const out: Point[] = []; let best = -Infinity;
   for (const p of pts.slice().sort((a, b) => a.x - b.x || b.y - a.y)) if (p.y > best) { out.push(p); best = p.y; }
   return out;
 }
 
-interface Box { x: number; y: number; w: number; h: number }
 const hit = (a: Box, b: Box) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+const PAD = { l: 44, r: 16, t: 14, b: 44 };
+/** Two round-ish ends around the data, so a log axis isn't half empty. */
+const snap = (v: number, up: boolean) => { const p = 10 ** Math.floor(Math.log10(v)), s = [1, 2, 3, 5, 10].map((k) => k * p); return up ? s.find((t) => t >= v * 0.999)! : s.filter((t) => t <= v * 1.001).pop()!; };
 
-/** Score vs cost/time scatter with Pareto frontier, non-overlapping labels, clickable dots, and instant SSR viewBox. */
-export function Scatter({ points, xName, yName, formatX, height = 400, log, names = true, showFrontier = true, svgRef }: {
-  points: Point[]; xName: string; yName: string; formatX: (v: number) => string; height?: number; log?: boolean; names?: boolean; showFrontier?: boolean; svgRef?: React.RefObject<SVGSVGElement | null>;
+/** Score against cost or time, with the frontier drawn and names placed clear of the dots, the line and each other. `focus` names only those models. */
+export function Scatter({ points, xName, yName, formatX, formatY = (v) => v.toFixed(1), axisY = (v) => String(+v.toPrecision(6)), height = 440, svgRef, focus }: {
+  points: Point[]; xName: string; yName: string; formatX: (v: number) => string; formatY?: (v: number) => string; axisY?: (v: number) => string; height?: number; svgRef?: React.RefObject<SVGSVGElement | null>; focus?: string[];
 }) {
-  const router = useRouter();
-  const labColor = useLabColor();
-  const box = useRef<HTMLDivElement>(null);
-  const [measured, setMeasured] = useState(0);
-  const hov = useHover();
-  const [tip, setTip] = useState<Point | null>(null);
+  const router = useRouter(), box = useRef<HTMLDivElement>(null), [measured, setMeasured] = useState(0), hov = useHover(), [tip, setTip] = useState<Point | null>(null);
   useEffect(() => {
     const el = box.current; if (!el) return;
     const ro = new ResizeObserver(([e]) => setMeasured(Math.round(e.contentRect.width)));
     ro.observe(el); return () => ro.disconnect();
   }, []);
-  const w = measured || 860;
-  const pad = { l: 46, r: 20, t: 16, b: 42 };
-  const xs = points.map((p) => p.x).filter((v) => v > 0), ys = points.map((p) => p.y);
-  const useLog = !!log && xs.length === points.length && xs.length > 0;
-  const xlo = useLog ? 10 ** Math.floor(Math.log10(Math.min(...xs) * 0.9)) : 0;
-  const xhi = useLog ? 10 ** Math.ceil(Math.log10(Math.max(...xs) * 1.1)) : niceMax(Math.max(0, ...xs) * 1.05);
-  const ylo = Math.max(0, Math.floor((Math.min(...ys, 100) - 5) / 10) * 10), yhi = niceMax(Math.max(0, ...ys) * 1.04);
-  const X = (v: number) => pad.l + (w - pad.l - pad.r) * (useLog ? (Math.log10(Math.max(xlo, v)) - Math.log10(xlo)) / (Math.log10(xhi) - Math.log10(xlo) || 1) : (v - xlo) / (xhi - xlo || 1));
-  const Y = (v: number) => pad.t + (height - pad.t - pad.b) * (1 - (v - ylo) / (yhi - ylo || 1));
-  const front = useMemo(() => frontier(points), [points]);
-  const frontKeys = useMemo(() => new Set(front.map((p) => p.key)), [front]);
-  const labels = useMemo(() => {
-    if (!names) return new Map<string, { x: number; y: number; anchor: "start" | "end" | "middle"; text: string }>();
-    const placed: Box[] = points.map((p) => ({ x: X(p.x) - 5, y: Y(p.y) - 5, w: 10, h: 10 }));
-    const out = new Map<string, { x: number; y: number; anchor: "start" | "end" | "middle"; text: string }>();
-    const order = points.slice().sort((a, b) => Number(frontKeys.has(b.key)) - Number(frontKeys.has(a.key)) || b.y - a.y);
-    for (const p of order) {
-      const text = levelText(p.effort) ? `${p.name} ${levelText(p.effort)}` : p.name;
-      const tw = text.length * 6.2, th = 14, cx = X(p.x), cy = Y(p.y);
-      const tries: [number, number, "start" | "end" | "middle", Box][] = [
-        [cx + 8, cy + 4, "start", { x: cx + 7, y: cy - 7, w: tw, h: th }],
-        [cx - 8, cy + 4, "end", { x: cx - 7 - tw, y: cy - 7, w: tw, h: th }],
-        [cx, cy - 9, "middle", { x: cx - tw / 2, y: cy - 21, w: tw, h: th }],
-        [cx, cy + 17, "middle", { x: cx - tw / 2, y: cy + 6, w: tw, h: th }],
-      ];
-      const ok = tries.find(([, , , b]) => b.x >= pad.l && b.x + b.w <= w - 4 && b.y >= 2 && b.y + b.h <= height - pad.b && !placed.some((q) => hit(b, q)));
-      if (ok) { placed.push(ok[3]); out.set(p.key, { x: ok[0], y: ok[1], anchor: ok[2], text }); }
+  const w = measured || 1180;
+  const g = useMemo(() => {
+    if (!points.length) return null;
+    const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
+    const xlo = snap(Math.min(...xs) * 0.92, false), xhi = snap(Math.max(...xs) * 1.08, true);
+    const span = Math.max(...ys) - Math.min(...ys) || 1, step = linearTicks(span)[1] || 1;
+    const ylo = Math.max(0, Math.floor((Math.min(...ys) - span * 0.04) / step) * step), yhi = Math.ceil((Math.max(...ys) + span * 0.04) / step) * step;
+    const X = (v: number) => PAD.l + ((w - PAD.l - PAD.r) * Math.log10(v / xlo)) / (Math.log10(xhi / xlo) || 1);
+    const Y = (v: number) => PAD.t + (height - PAD.t - PAD.b) * (1 - (v - ylo) / (yhi - ylo || 1));
+    const front = frontier(points), keys = new Set(front.map((p) => p.key));
+    // Names go where nothing is: dots and the frontier line first claim their space, then the frontier's names, then the best of the rest.
+    const dot = (p: Point): Box => ({ x: X(p.x) - 6, y: Y(p.y) - 6, w: 12, h: 12 });
+    const taken = points.map(dot), named = points.filter((p) => focus?.includes(p.modelId)).map(dot);
+    for (let i = 1; i < front.length; i++) {
+      const [ax, ay, bx, by] = [X(front[i - 1].x), Y(front[i - 1].y), X(front[i].x), Y(front[i].y)], n = Math.ceil(Math.hypot(bx - ax, by - ay) / 5);
+      for (let k = 0; k <= n; k++) taken.push({ x: ax + ((bx - ax) * k) / n - 1.5, y: ay + ((by - ay) * k) / n - 1.5, w: 3, h: 3 });
     }
-    return out;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- X and Y derive from w, height, and points
-  }, [points, names, w, height, useLog, frontKeys]);
-  const xt = useLog ? logTicks(xlo, xhi) : linearTicks(xhi);
-  const yt = linearTicks(yhi, ylo);
+    const labels = new Map<string, Label>();
+    for (const p of points.slice().sort((a, b) => Number(focus?.includes(b.modelId) ?? 0) - Number(focus?.includes(a.modelId) ?? 0) || Number(keys.has(b.key)) - Number(keys.has(a.key)) || b.y - a.y)) {
+      if (focus && !focus.includes(p.modelId)) continue;
+      const text = [p.name, levelText(p.effort)].filter(Boolean).join(" "), tw = text.length * 6.3 + 2, cx = X(p.x), cy = Y(p.y);
+      const at = (x: number, y: number, anchor: Label["anchor"]): [Label, Box] => [{ x, y, anchor, text }, { x: anchor === "start" ? x : anchor === "end" ? x - tw : x - tw / 2, y: y - 11, w: tw, h: 14 }];
+      const spots = [at(cx - 9, cy - 7, "end"), at(cx - 10, cy + 4, "end"), at(cx, cy - 11, "middle"), at(cx + 10, cy + 4, "start"), at(cx + 8, cy + 15, "start"), at(cx, cy + 20, "middle"), at(cx - 8, cy + 16, "end"), at(cx + 9, cy - 7, "start")]
+        .filter(([, b]) => b.x >= PAD.l + 2 && b.x + b.w <= w - 2 && b.y >= 0 && b.y + b.h <= height - PAD.b);
+      // A model in focus always gets its name, over the faded dots if it has to.
+      const free = spots.find(([, b]) => !taken.some((q) => hit(b, q))) ?? (focus && spots.find(([, b]) => !named.some((q) => hit(b, q))));
+      if (free) { taken.push(free[1]); named.push(free[1]); labels.set(p.key, free[0]); }
+    }
+    return { X, Y, xt: logTicks(xlo, xhi), yt: linearTicks(yhi, ylo).filter((t) => t >= ylo), front, keys, labels };
+  }, [points, w, height, focus]);
 
+  if (!g) return <p className="oa-none">No model matches the selection.</p>;
+  const { X, Y, xt, yt, front, keys, labels } = g, x1 = w - PAD.r, y1 = height - PAD.b;
+  const every = Math.ceil(xt.length / Math.max(3, Math.floor(w / 70)));
   return (
-    <div ref={box} className="oa-chart" style={{ height }} onMouseLeave={() => { setTip(null); setHover(null); }}>
-      {!points.length ? <div className="oa-chempty" style={{ height }}>No model matches the selection.</div> : (
-        <svg ref={svgRef} width={measured || "100%"} height={height} viewBox={`0 0 ${w} ${height}`} role="img" aria-label={`${yName} versus ${xName}`} className="oa-svg" data-hov={hov && points.some((p) => p.modelId === hov) ? "" : undefined}>
-          {yt.map((t) => <g key={`y${t}`}><line className="oa-grid" x1={pad.l} x2={w - pad.r} y1={Y(t)} y2={Y(t)} /><text className="oa-tick" x={pad.l - 8} y={Y(t) + 4} textAnchor="end">{tickText(t)}</text></g>)}
-          {xt.map((t) => <g key={`x${t}`}><line className="oa-grid" x1={X(t)} x2={X(t)} y1={pad.t} y2={height - pad.b} /><text className="oa-tick" x={X(t)} y={height - pad.b + 16} textAnchor="middle">{formatX(t)}</text></g>)}
-          <text className="oa-axis" x={(pad.l + w - pad.r) / 2} y={height - 6} textAnchor="middle">{xName}{useLog ? " (log scale)" : ""}</text>
-          <text className="oa-axis" x={12} y={(pad.t + height - pad.b) / 2} textAnchor="middle" transform={`rotate(-90 12 ${(pad.t + height - pad.b) / 2})`}>{yName}</text>
-          {showFrontier && front.length > 1 && <polyline className="oa-front" points={front.map((p) => `${X(p.x)},${Y(p.y)}`).join(" ")} />}
-          {points.map((p) => {
-            const l = labels.get(p.key), on = hov === p.modelId;
-            return (
-              <g key={p.key} className="oa-bar oa-click" data-on={on || undefined} onClick={() => router.push(`/models/${p.modelId}`)} onMouseEnter={() => { setHover(p.modelId); setTip(p); }}>
-                <circle cx={X(p.x)} cy={Y(p.y)} r={12} fill="transparent" />
-                <circle className="oa-dot2" cx={X(p.x)} cy={Y(p.y)} r={frontKeys.has(p.key) ? 5.5 : 4.5} fill={labColor(p.labId)} />
-                {l && <text className="oa-plabel" x={l.x} y={l.y} textAnchor={l.anchor}>{l.text}</text>}
-              </g>
-            );
-          })}
-        </svg>
-      )}
+    <div ref={box} className="oa-scatter" style={{ height }} onPointerLeave={() => { setTip(null); setHover(null); }}>
+      <svg ref={svgRef} width="100%" height={height} viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" role="img" aria-label={`${yName} against ${xName}`} data-hov={hov && points.some((p) => p.modelId === hov) ? "" : undefined}>
+        {yt.map((t) => <g key={t}><line className="g" x1={PAD.l} x2={x1} y1={Y(t)} y2={Y(t)} /><text className="t" x={PAD.l - 8} y={Y(t) + 4} textAnchor="end">{axisY(t)}</text></g>)}
+        {xt.map((t, i) => i % every === 0 && <text key={t} className="t" x={X(t)} y={y1 + 18} textAnchor="middle">{formatX(t)}</text>)}
+        <text className="a" x={(PAD.l + x1) / 2} y={height - 6} textAnchor="middle">{xName}</text>
+        <text className="a" x={12} y={(PAD.t + y1) / 2} textAnchor="middle" transform={`rotate(-90 12 ${(PAD.t + y1) / 2})`}>{yName}</text>
+        {front.length > 1 && <polyline className="f" points={front.map((p) => `${X(p.x).toFixed(1)},${Y(p.y).toFixed(1)}`).join(" ")} />}
+        {points.map((p) => {
+          const l = labels.get(p.key), dim = focus && !focus.includes(p.modelId);
+          return (
+            <g key={p.key} className="p" data-on={hov === p.modelId || undefined} data-dim={dim || undefined} onClick={() => router.push(`/models/${p.modelId}`)} onPointerEnter={() => { setHover(p.modelId); setTip(p); }}>
+              <circle cx={X(p.x)} cy={Y(p.y)} r={13} fill="transparent" />
+              <circle cx={X(p.x)} cy={Y(p.y)} r={keys.has(p.key) || (focus && !dim) ? 6 : 4.5} style={{ fill: labColor(p.labId, p.tone) }} />
+              {l && <text className="n" x={l.x} y={l.y} textAnchor={l.anchor}>{l.text}</text>}
+            </g>
+          );
+        })}
+      </svg>
       {tip && (
-        <div className="oa-tip" style={{ left: Math.min(Math.max(8, X(tip.x) + 14), Math.max(8, w - 220)), top: Math.max(4, Y(tip.y) - 12) }}>
-          <b>{tip.name}</b>{levelText(tip.effort) && <span> · {effortName(tip.effort)}</span>}
-          <div>{yName}: {tip.y.toFixed(1)}</div><div>{xName}: {formatX(tip.x)}</div>
-          {frontKeys.has(tip.key) && <div className="oa-tipsub">On the frontier: nothing is both cheaper and better.</div>}
+        <div className="oa-tip" style={{ left: Math.min(X(tip.x) + 14, w - 220), top: Math.max(4, Y(tip.y) - 12) }}>
+          <b>{tip.name}</b>{levelText(tip.effort) && ` ${levelName(tip.effort)}`}<div>{yName} {formatY(tip.y)}</div><div>{xName} {formatX(tip.x)}</div>
         </div>
       )}
     </div>
-  );
-}
-
-function ScatterMenu({ title, s, set, defaults }: { title: string; s: ScatterSettings; set: (s: ScatterSettings) => void; defaults: ScatterSettings }) {
-  const [open, setOpen] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
-  useLightDismiss(root, useCallback(() => setOpen(false), []));
-  useEffect(() => {
-    if (!open) return;
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("keydown", esc);
-    return () => document.removeEventListener("keydown", esc);
-  }, [open]);
-  const seg = (value: boolean, a: [string, string], b: [string, string], onSet: (v: boolean) => void, label: string) =>
-    <div className="oa-seg" role="group" aria-label={label}><button type="button" aria-pressed={value} title={a[1]} onClick={() => onSet(true)}>{a[0]}</button><button type="button" aria-pressed={!value} title={b[1]} onClick={() => onSet(false)}>{b[0]}</button></div>;
-  return (
-    <div ref={root} className="oa-pwrap">
-      <button type="button" className="oa-ibtn sm" aria-expanded={open} aria-label={`${title} settings`} title="Chart settings" onClick={() => setOpen(!open)}><IconAdjustmentsHorizontal size={16} stroke={1.6} /></button>
-      {open && (
-        <div className="oa-menu oa-settings" role="dialog" aria-label={`${title} settings`}>
-          <div className="oa-mhead"><b>{title}</b><span>Settings for this chart only.</span></div>
-          <div className="oa-srow"><span>Names<small>Show names next to dots.</small></span>{seg(s.names, ["On", "Show names"], ["Off", "Dots only"], (v) => set({ ...s, names: v }), "Names")}</div>
-          <div className="oa-srow"><span>Frontier<small>Models nothing beats.</small></span>{seg(s.frontier, ["On", "Show frontier"], ["Off", "Hide frontier"], (v) => set({ ...s, frontier: v }), "Frontier line")}</div>
-          <div className="oa-srow"><span>Scale<small>Log spreads wide ranges.</small></span>{seg(s.log, ["Log", "x10 steps"], ["Linear", "Even steps"], (v) => set({ ...s, log: v }), "Horizontal scale")}</div>
-          <div className="oa-mfoot"><button type="button" className="oa-btn sm" onClick={() => set(defaults)}><IconRotate size={14} stroke={1.7} aria-hidden="true" />Reset</button></div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function ScatterCard({ id, title, desc, info, points, xName, yName, formatX, height, extra, models = true }: {
-  id?: string; title: string; desc?: string; info?: string; points: Point[]; xName: string; yName: string; formatX: (v: number) => string; height?: number; extra?: React.ReactNode; models?: boolean;
-}) {
-  const sel = useSelection();
-  const defaults: ScatterSettings = { names: true, frontier: true, log: true };
-  const [s, set] = useState<ScatterSettings>(defaults);
-  const svg = useRef<SVGSVGElement | null>(null);
-  const shown = useMemo(() => sel.rows(points, (a, b) => a.y > b.y), [sel, points]);
-  return (
-    <ChartCard
-      id={id} title={title} desc={desc} info={info} extra={extra} models={models}
-      onPng={() => savePng(svg.current, title)}
-      onCsv={() => saveCsv(title, ["model", "reasoning level", yName, xName], shown.map((p) => [p.name, p.effort, p.y, p.x]))}
-      settings={<ScatterMenu title={title} s={s} set={set} defaults={defaults} />}
-    >
-      <Scatter points={shown} xName={xName} yName={yName} formatX={formatX} height={height} log={s.log} names={s.names} showFrontier={s.frontier} svgRef={svg} />
-    </ChartCard>
   );
 }

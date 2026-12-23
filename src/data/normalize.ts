@@ -89,6 +89,7 @@ export const LABS: Lab[] = [
   // The same companies as xai and google: SpaceXAI is xAI's new name, Google Cloud serves Google's models.
   { id: "spacexai", name: "SpaceXAI", color: "#7B4FD8" },
   { id: "google-cloud", name: "Google Cloud", color: "#3B78D8" },
+  { id: "subquadratic", name: "Subquadratic", color: "#3F7D3C" },
   { id: "other", name: "Other", color: "#A3A39B" },
 ];
 
@@ -128,6 +129,8 @@ const FAMILIES: { re: RegExp; id: (m: RegExpMatchArray) => string; name: (m: Reg
   { re: /\bgpt[\s-]*4o[\s-]*(mini)?\b/, id: (m) => `gpt-4o${m[1] ? "-mini" : ""}`, name: (m) => `GPT-4o${m[1] ? " mini" : ""}`, lab: "openai" },
   // codenamed variants (Sol/Luna/Terra/Astra...) and tiers are distinct models
   { re: /\bgpt[\s-]*(\d+(?:\.\d+)?)[\s-]*(mini|nano|pro|codex|sol|luna|terra|astra|chat|instant)(?:[\s-]+(mini|nano|pro|codex))?\b/, id: (m) => `gpt-${m[1]}-${m[2]}${m[3] ? "-" + m[3] : ""}`, name: (m) => `GPT-${m[1]} ${cap(m[2])}${m[3] ? " " + cap(m[3]) : ""}`, lab: "openai", reasoning: true },
+  // SWE-sweep writes the codename first and drops "GPT" ("Astra 6.2", "Luna 5.6"): the same models.
+  { re: /^(sol|luna|terra|astra)[\s-]+(\d+(?:\.\d+)?)(?:[\s-]+(mini|nano|pro|codex))?\b/, id: (m) => `gpt-${m[2]}-${m[1]}${m[3] ? "-" + m[3] : ""}`, name: (m) => `GPT-${m[2]} ${cap(m[1])}${m[3] ? " " + cap(m[3]) : ""}`, lab: "openai", reasoning: true },
   { re: /\bgpt[\s-]*(\d+(?:\.\d+)?)\b/, id: (m) => `gpt-${m[1]}`, name: (m) => `GPT-${m[1]}`, lab: "openai", reasoning: true },
   { re: /\bo(\d)[\s-]*(mini|pro)?\b/, id: (m) => `o${m[1]}${m[2] ? "-" + m[2] : ""}`, name: (m) => `o${m[1]}${m[2] ? " " + m[2] : ""}`, lab: "openai", reasoning: true },
   // Google
@@ -156,10 +159,12 @@ const FAMILIES: { re: RegExp; id: (m: RegExpMatchArray) => string; name: (m: Reg
   { re: /\bqwen[\s-]*(\d+(?:\.\d+)?)[\s-]+(\d+(?:\.\d+)?)([bt])(?:[\s-]*a(\d+)([bt]))?\b/, id: (m) => `qwen-${m[1]}-${m[2]}${m[3]}${m[4] ? `-a${m[4]}${m[5]}` : ""}`, name: (m) => `Qwen ${m[1]} ${m[2]}${m[3].toUpperCase()}${m[4] ? `-A${m[4]}${m[5].toUpperCase()}` : ""}`, lab: "alibaba" },
   { re: /\bqwen[\s-]*(\d+(?:\.\d+)?)[\s-]*(max|plus|turbo|coder|flash)?\b/, id: (m) => `qwen-${m[1]}${m[2] ? "-" + m[2] : ""}`, name: (m) => `Qwen ${m[1]}${m[2] ? " " + m[2][0].toUpperCase() + m[2].slice(1) : ""}`, lab: "alibaba" },
   // Moonshot
-  { re: /\bkimi[\s-]*k(\d+(?:\.\d+)?)[\s-]*(code|thinking|instruct)?\b/, id: (m) => `kimi-k${m[1]}${m[2] === "code" ? "-code" : ""}`, name: (m) => `Kimi K${m[1]}${m[2] === "code" ? " Code" : ""}`, lab: "moonshot", reasoning: true },
+  { re: /\bkimi[\s-]*k(\d+(?:\.\d+)?)[\s-]*(code|flash|thinking|instruct)?\b/, id: (m) => `kimi-k${m[1]}${m[2] === "code" || m[2] === "flash" ? "-" + m[2] : ""}`, name: (m) => `Kimi K${m[1]}${m[2] === "code" || m[2] === "flash" ? " " + cap(m[2]) : ""}`, lab: "moonshot", reasoning: true },
   // Mistral
   { re: /\bmercury[\s-]*(\d+(?:\.\d+)?)\b/, id: (m) => `mercury-${m[1]}`, name: (m) => `Mercury ${m[1]}`, lab: "inception" },
   { re: /\blaguna[\s-]*(m|xs)[\s.-]*(\d+(?:\.\d+)?)\b/, id: (m) => `laguna-${m[1]}-${m[2]}`, name: (m) => `Laguna ${m[1].toUpperCase()}.${m[2]}`, lab: "poolside" },
+  // Mistral 5 Nano (95B) and Mistral 5 Flash (422B) are two models, with the tier after the version. Without this both read as a bare "Mistral 5". AA's slugs write 5.0.
+  { re: /\bmistral[\s-]*(\d+(?:\.\d+)?)[\s-]+(nano|flash)\b/, id: (m) => `mistral-${m[1].replace(/\.0$/, "")}-${m[2]}`, name: (m) => `Mistral ${m[1].replace(/\.0$/, "")} ${cap(m[2])}`, lab: "mistral", reasoning: true },
   { re: /\b(mistral|magistral|devstral|codestral)[\s-]*(large|medium|small)?[\s-]*(\d+(?:\.\d+)?)?\b/, id: (m) => `${m[1]}${m[2] ? "-" + m[2] : ""}${m[3] ? "-" + m[3] : ""}`, name: (m) => `${m[1][0].toUpperCase()}${m[1].slice(1)}${m[2] ? " " + m[2][0].toUpperCase() + m[2].slice(1) : ""}${m[3] ? " " + m[3] : ""}`, lab: "mistral" },
   // Zhipu
   { re: /\bglm[\s-]*(\d+(?:\.\d+)?)[\s-]*(air|flashx|flash|v)?\b/, id: (m) => `glm-${m[1]}${m[2] ? "-" + m[2] : ""}`, name: (m) => `GLM ${m[1]}${m[2] ? " " + (m[2] === "flashx" ? "FlashX" : m[2][0].toUpperCase() + m[2].slice(1)) : ""}`, lab: "zhipu", reasoning: true },

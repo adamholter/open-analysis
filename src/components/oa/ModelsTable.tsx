@@ -1,241 +1,97 @@
 "use client";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { IconArrowDown, IconArrowUp, IconCheck, IconLockOpen } from "@tabler/icons-react";
-import { LabLogo } from "./LabLogo";
-import { warmLabLogos } from "./warm-logos";
-import { useLabColor } from "./palette";
 import type { ModelRow } from "@/lib/bars";
+import { loadModels, useData } from "@/lib/client-data";
 import { age, date, money, rate } from "@/lib/format";
+import { labColor } from "@/lib/lab-colors";
+import { Seg } from "./chart";
+import { Go } from "./Go";
+import { LabLogo } from "./LabLogo";
+import { places } from "./RankBars";
 import { SearchBox } from "./SearchBox";
 
-type Key = "name" | "release" | "score" | "cost" | "speed" | "results";
-const PAGE_SIZE = 80;
+type Key = "name" | "score" | "cost" | "speed" | "release" | "results";
+const CHUNK = 80, LABS = 14;
 
-/**
- * Priors-inspired Models directory: left lab sidebar rail with real logos & counts,
- * compact filter bar, one-line rows with proportional score bars, compare checkboxes, and incremental rendering.
- */
-export function ModelsTable({ rows, labs, indexSize, asOf }: {
-  rows: ModelRow[];
-  labs: { id: string; name: string }[];
-  indexSize: number;
-  asOf: string;
-}) {
-  const router = useRouter();
-  const labColor = useLabColor();
-  const [q, setQ] = useState("");
-  const deferredQ = useDeferredValue(q);
-  const [sort, setSort] = useState<{ k: Key; dir: 1 | -1 }>({ k: "score", dir: -1 });
-  const [lab, setLab] = useState("all");
-  const [tier, setTier] = useState<"ranked" | "all">("ranked");
-  const [openOnly, setOpenOnly] = useState(false);
-  const [basis, setBasis] = useState<"api" | "sub">("api");
-  const [compareIds, setCompareIds] = useState<string[]>([]);
-  const [limit, setLimit] = useState(PAGE_SIZE);
-
-  const labName = useMemo(() => new Map(labs.map((l) => [l.id, l.name])), [labs]);
-  const s = deferredQ.trim().toLowerCase();
-
-  // Base filtered set (ignoring lab & tier) for lab rail counts.
-  const base = useMemo(() => rows.filter((r) => {
-    if (openOnly && r.open !== true) return false;
-    if (s && !`${r.name} ${labName.get(r.labId) ?? r.labId} ${r.id}`.toLowerCase().includes(s)) return false;
-    return true;
-  }), [rows, openOnly, s, labName]);
-
-  // Lab rail counts: [rankedCount, totalCount] per lab, sorted by ranked count then total.
-  const labStats = useMemo(() => {
-    const map = new Map<string, { ranked: number; total: number }>();
-    for (const r of base) {
-      const cur = map.get(r.labId) ?? { ranked: 0, total: 0 };
-      cur.total++;
-      if (r.score != null) cur.ranked++;
-      map.set(r.labId, cur);
-    }
-    return labs
-      .filter((l) => map.has(l.id))
-      .map((l) => ({ ...l, ...map.get(l.id)! }))
-      .sort((a, b) => b.ranked - a.ranked || b.total - a.total || a.name.localeCompare(b.name));
-  }, [base, labs]);
-
-  const rankedTotal = useMemo(() => base.filter((r) => r.score != null).length, [base]);
-  const hasSub = useMemo(() => rows.some((r) => r.costSub != null), [rows]);
-
-  const costOf = (r: ModelRow) => (basis === "sub" ? (r.costSub ?? r.cost) : r.cost);
+/** Every model with results. The ranked ones come with the page; the rest load after it. */
+export function ModelsTable({ first, labs, total, asOf }: { first: ModelRow[]; labs: { id: string; name: string; ranked: number; total: number }[]; total: number; asOf: string }) {
+  const router = useRouter(), all = useData(loadModels), rows = all ?? first;
+  const [q, setQ] = useState(""), s = useDeferredValue(q).trim().toLowerCase(), [lab, setLab] = useState("all"), [moreLabs, setMoreLabs] = useState(false);
+  const [tier, setTier] = useState<"ranked" | "all">("ranked"), [open, setOpen] = useState(false), [basis, setBasis] = useState<"api" | "sub">("api");
+  const [sort, setSort] = useState<{ k: Key; dir: 1 | -1 }>({ k: "score", dir: -1 }), [picked, setPicked] = useState<string[]>([]);
+  const names = useMemo(() => new Map(labs.map((l) => [l.id, l.name])), [labs]);
 
   const shown = useMemo(() => {
-    const val = (r: ModelRow, k: Key): number | string | undefined => {
-      if (k === "name") return r.name.toLowerCase();
-      if (k === "release") return r.releaseDate;
-      if (k === "score") return r.score;
-      if (k === "cost") return costOf(r);
-      if (k === "speed") return r.speed;
-      return r.results;
-    };
-    const searching = s.length > 0;
-    return base
-      .filter((r) => (lab === "all" || r.labId === lab) && (searching || tier === "all" || r.score != null))
+    const val = (r: ModelRow): number | string | undefined => (sort.k === "name" ? r.name.toLowerCase() : sort.k === "release" ? r.releaseDate : sort.k === "cost" ? (basis === "sub" ? r.costSub : r.cost) : r[sort.k as "score" | "speed" | "results"]);
+    return rows
+      .filter((r) => (lab === "all" || r.labId === lab) && (!open || r.open) && (s ? `${r.name} ${names.get(r.labId)}`.toLowerCase().includes(s) : tier === "all" || r.score != null))
       .sort((a, b) => {
-        const x = val(a, sort.k), y = val(b, sort.k);
-        if (x == null && y == null) return b.results - a.results;
-        if (x == null) return 1;
-        if (y == null) return -1;
+        const x = val(a), y = val(b);
+        if (x == null || y == null) return Number(x == null) - Number(y == null) || b.results - a.results;
         return (x < y ? -1 : x > y ? 1 : 0) * sort.dir;
       });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- costOf tracks basis
-  }, [base, lab, tier, s, sort, basis]);
+  }, [rows, lab, open, s, names, tier, sort, basis]);
+  const rank = useMemo(() => { const on = rows.filter((r) => r.score != null), at = places(on.map((r) => r.score!.toFixed(1))); return new Map(on.map((r, i) => [r.id, at[i]])); }, [rows]);
 
-  useEffect(() => { warmLabLogos(labStats.slice(0, 20).map((l) => l.id)); }, [labStats]);
+  const list = `${lab}|${s}|${tier}|${open}|${sort.k}${sort.dir}`, [drawn, setDrawn] = useState({ list, n: CHUNK });
+  if (drawn.list !== list) setDrawn({ list, n: CHUNK });
+  const more = shown.length > drawn.n, end = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!more || !end.current) return;
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) startTransition(() => setDrawn((d) => ({ ...d, n: d.n + CHUNK }))); }, { rootMargin: "1200px 0px" });
+    io.observe(end.current); return () => io.disconnect();
+  }, [more, drawn.n]);
 
-  const topScore = Math.max(1, ...rows.map((r) => r.score ?? 0));
-  const toggleCompare = (id: string) => setCompareIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev.length < 4 ? [...prev, id] : prev));
-
-  const th = (k: Key, label: string, num = false) => (
-    <th key={k} className={num ? "num" : undefined} aria-sort={sort.k === k ? (sort.dir > 0 ? "ascending" : "descending") : undefined}>
-      <button type="button" className="oa-thsort" onClick={() => setSort(sort.k === k ? { k, dir: (sort.dir * -1) as 1 | -1 } : { k, dir: k === "name" || k === "cost" ? 1 : -1 })}>
-        {label}{sort.k === k && (sort.dir > 0 ? <IconArrowUp size={12} stroke={2} /> : <IconArrowDown size={12} stroke={2} />)}
-      </button>
+  const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : p.length < 4 ? [...p, id] : p));
+  const th = (k: Key, label: string, cls?: string) => (
+    <th className={cls} aria-sort={sort.k === k ? (sort.dir > 0 ? "ascending" : "descending") : undefined}>
+      <button type="button" onClick={() => setSort(sort.k === k ? { k, dir: -sort.dir as 1 | -1 } : { k, dir: k === "name" || k === "cost" ? 1 : -1 })}>{label}{sort.k === k && (sort.dir > 0 ? <IconArrowUp size={13} stroke={2} /> : <IconArrowDown size={13} stroke={2} />)}</button>
     </th>
   );
+  const railed = moreLabs ? labs : labs.filter((l) => tier === "all" || l.ranked).slice(0, LABS);
 
   return (
     <div className="oa-dir">
-      <aside className="oa-dir-rail" aria-label="Filter by lab">
-        <button type="button" className="oa-rail-item" aria-current={lab === "all" || undefined} onClick={() => { setLab("all"); setLimit(PAGE_SIZE); }}>
-          <span>All labs</span>
-          <small>{rankedTotal}/{base.length}</small>
-        </button>
-        {labStats.map((l) => (
-          <button key={l.id} type="button" className="oa-rail-item" aria-current={lab === l.id || undefined} onClick={() => { setLab(l.id); setLimit(PAGE_SIZE); }}>
-            <LabLogo lab={l.id} name={l.name} size={17} />
-            <span className="oa-trunc">{l.name}</span>
-            <small>{l.ranked}/{l.total}</small>
-          </button>
-        ))}
+      <aside aria-label="Labs">
+        <button type="button" aria-current={lab === "all" || undefined} onClick={() => setLab("all")}>All labs</button>
+        {railed.map((l) => <button key={l.id} type="button" aria-current={lab === l.id || undefined} onClick={() => { setLab(l.id); if (!l.ranked) setTier("all"); }}><LabLogo lab={l.id} name={l.name} size={18} /><span>{l.name}</span><small>{tier === "all" ? l.total : l.ranked || ""}</small></button>)}
+        {labs.length > railed.length || moreLabs ? <button type="button" className="m" onClick={() => setMoreLabs(!moreLabs)}>{moreLabs ? "Fewer labs" : `${labs.length - railed.length} more labs`}</button> : null}
       </aside>
-
-      <div className="oa-dir-main">
-        <div className="oa-dir-search">
-          <SearchBox value={q} onChange={(v) => { setQ(v); setLimit(PAGE_SIZE); }} placeholder="Search models or labs" label="Search models" />
-          <select aria-label="Lab" className="oa-select oa-mob-lab" value={lab} onChange={(e) => { setLab(e.target.value); setLimit(PAGE_SIZE); }}>
-            <option value="all">All labs ({base.length})</option>
-            {labStats.map((l) => <option key={l.id} value={l.id}>{l.name} ({l.ranked}/{l.total})</option>)}
-          </select>
+      <div>
+        <div className="oa-tools">
+          <SearchBox value={q} onChange={setQ} placeholder={`Search ${total} models`} label="Search models" />
+          <select className="oa-select oa-phone" aria-label="Lab" value={lab} onChange={(e) => setLab(e.target.value)}><option value="all">All labs</option>{labs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select>
+          <Seg label="Models" value={tier} options={[["ranked", "Ranked"], ["all", "All"]]} onChange={setTier} />
+          <Seg label="Cost" value={basis} options={[["api", "API cost"], ["sub", "Subscription"]]} onChange={setBasis} />
+          <button type="button" className="oa-btn" aria-pressed={open} onClick={() => setOpen(!open)}><IconLockOpen size={16} stroke={1.6} aria-hidden="true" />Open weights</button>
         </div>
-
-        <div className="oa-dir-tools">
-          {!s && (
-            <div className="oa-seg" role="group" aria-label="Show models">
-              <button type="button" aria-pressed={tier === "ranked"} onClick={() => { setTier("ranked"); setLimit(PAGE_SIZE); }}>Ranked <small>{rankedTotal}</small></button>
-              <button type="button" aria-pressed={tier === "all"} onClick={() => { setTier("all"); setLimit(PAGE_SIZE); }}>All <small>{base.length}</small></button>
-            </div>
-          )}
-          <button type="button" className="oa-fchip" aria-pressed={openOnly} onClick={() => { setOpenOnly(!openOnly); setLimit(PAGE_SIZE); }}>
-            <IconLockOpen size={14} stroke={1.7} aria-hidden="true" />Open weights
-          </button>
-          {hasSub && (
-            <div className="oa-seg" role="group" aria-label="Cost pricing basis">
-              <button type="button" aria-pressed={basis === "api"} onClick={() => setBasis("api")}>API cost</button>
-              <button type="button" aria-pressed={basis === "sub"} onClick={() => setBasis("sub")}>Subscription</button>
-            </div>
-          )}
-          <span className="oa-muted oa-dir-count">
-            {compareIds.length >= 2 ? (
-              <button type="button" className="oa-cta sm" onClick={() => router.push(`/compare?c=${compareIds.map(encodeURIComponent).join(",")}`)}>
-                Compare {compareIds.length} models
-              </button>
-            ) : compareIds.length === 1 ? (
-              <>Pick 1 more to compare <button type="button" className="oa-link" onClick={() => setCompareIds([])}>Clear</button></>
-            ) : (
-              `${shown.length} models`
-            )}
-          </span>
-        </div>
-
-        <div className="oa-card oa-mt">
-          <div className="oa-scroll">
-            <table className="oa-table oa-mtable">
-              <thead>
-                <tr>
-                  <th style={{ width: 32 }} aria-label="Select to compare" />
-                  <th style={{ width: 36 }}>#</th>
-                  {th("name", "Model")}
-                  {th("score", "Open Index", true)}
-                  {th("cost", basis === "sub" ? "Sub / task" : "API / task", true)}
-                  {th("speed", "Speed", true)}
-                  {th("release", "Released", true)}
-                  {th("results", "Benchmarks", true)}
+        {picked.length > 0 && <div className="oa-cmpgo">
+          <span>{picked.length === 1 ? "Pick another to compare" : `${picked.length} models picked`}</span>
+          <button type="button" className="oa-btn" onClick={() => setPicked([])}>Clear</button>
+          <button type="button" className="oa-cta" disabled={picked.length < 2} onClick={() => router.push(`/compare?c=${picked.map(encodeURIComponent).join(",")}`)}>Compare</button>
+        </div>}
+        <table className="oa-table oa-models">
+          <thead><tr><th className="k"><span className="sr-only">Compare</span></th><th className="r">Rank</th>{th("name", "Model")}{th("score", "Open Index", "s")}{th("cost", "Cost per task", "num w1")}{th("speed", "Tokens/s", "num w2")}{th("release", "Released", "num w2")}{th("results", "Benchmarks", "num w3")}</tr></thead>
+          <tbody>
+            {shown.slice(0, drawn.n).map((r) => {
+              const on = picked.includes(r.id), rel = age(r.releaseDate, asOf), cost = basis === "sub" ? r.costSub : r.cost;
+              return (
+                <tr key={r.id}>
+                  <td className="k"><button type="button" role="checkbox" aria-checked={on} aria-label={`Compare ${r.name}`} disabled={!on && picked.length >= 4} onClick={() => toggle(r.id)}><i className="oa-cb" data-state={on ? "on" : "off"}>{on && <IconCheck size={11} stroke={3} />}</i></button></td>
+                  <td className="r">{rank.get(r.id) ?? ""}</td>
+                  <td className="n"><Go href={`/models/${r.id}`}><LabLogo lab={r.labId} name={names.get(r.labId)} size={18} /><b>{r.name}</b>{r.open && <IconLockOpen size={14} stroke={1.6} aria-label="Open weights" />}<small>{names.get(r.labId)}</small></Go></td>
+                  <td className="s">{r.score != null ? <span className="oa-q" style={{ "--p": `${r.score}%`, "--c": labColor(r.labId) } as CSSProperties}>{r.score.toFixed(1)}<i /></span> : <small>{r.best ? `#${r.best.rank} in ${r.best.name}` : ""}</small>}</td>
+                  <td className="num w1">{cost != null ? money(cost) : ""}</td><td className="num w2">{r.speed != null ? rate(r.speed) : ""}</td>
+                  <td className="num w2" data-new={rel.fresh || undefined} title={date(r.releaseDate)}>{rel.text}</td><td className="num w3">{r.results}</td>
                 </tr>
-              </thead>
-              <tbody>
-                {shown.slice(0, limit).map((r, i) => {
-                  const picked = compareIds.includes(r.id);
-                  const rel = age(r.releaseDate, asOf);
-                  const cost = costOf(r);
-                  return (
-                    <tr key={r.id}>
-                      <td>
-                        <button
-                          type="button"
-                          role="checkbox"
-                          aria-checked={picked}
-                          aria-label={`Compare ${r.name}`}
-                          className="oa-rowcb"
-                          data-on={picked || undefined}
-                          disabled={!picked && compareIds.length >= 4}
-                          onClick={() => toggleCompare(r.id)}
-                        >
-                          {picked && <IconCheck size={11} stroke={3} />}
-                        </button>
-                      </td>
-                      <td className="oa-muted">{r.score != null ? i + 1 : "–"}</td>
-                      <td>
-                        <Link href={`/models/${r.id}`} className="oa-mname">
-                          <LabLogo lab={r.labId} name={labName.get(r.labId)} size={18} />
-                          <span className="oa-mname-t">
-                            <b>{r.name}{r.open && <IconLockOpen size={12} stroke={1.8} className="oa-open-i" title="Open weights" />}</b>
-                            <small>{labName.get(r.labId) ?? r.labId}{r.paramsB ? ` · ${r.paramsB >= 1000 ? `${+(r.paramsB / 1000).toFixed(1)}T` : `${Math.round(r.paramsB)}B`}` : ""}</small>
-                          </span>
-                        </Link>
-                      </td>
-                      <td className="num">
-                        {r.score != null ? (
-                          <span className="oa-ibar" title={`Measured on ${r.measured} of ${indexSize} index benchmarks`}>
-                            <b>{r.score.toFixed(1)}</b>
-                            <span className="oa-itrack"><i style={{ width: `${(100 * r.score) / topScore}%`, background: labColor(r.labId) }} /></span>
-                          </span>
-                        ) : (
-                          <span className="oa-muted">{r.best ? `${r.best.name} #${r.best.rank}` : "–"}</span>
-                        )}
-                      </td>
-                      <td className="num">{cost != null ? money(cost) : "–"}</td>
-                      <td className="num">{r.speed != null ? `${rate(r.speed)} t/s` : "–"}</td>
-                      <td className={`num ${rel.fresh ? "oa-fresh" : "oa-muted"}`} title={date(r.releaseDate)}>{rel.text}</td>
-                      <td className="num">{r.results}</td>
-                    </tr>
-                  );
-                })}
-                {!shown.length && (
-                  <tr>
-                    <td colSpan={8} className="oa-muted" style={{ padding: 24, textAlign: "center" }}>
-                      No models match. <button type="button" className="oa-link" onClick={() => { setQ(""); setLab("all"); setOpenOnly(false); setTier("all"); }}>Clear filters</button>
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {shown.length > limit && (
-          <div className="oa-center">
-            <button type="button" className="oa-btn" onClick={() => setLimit((l) => l + PAGE_SIZE)}>
-              Show more ({limit} of {shown.length})
-            </button>
-          </div>
-        )}
+              );
+            })}
+          </tbody>
+        </table>
+        {!shown.length && <p className="oa-none tall">{all ? "No model matches." : ""}</p>}
+        {more && <div ref={end} style={{ height: 1 }} />}
       </div>
     </div>
   );

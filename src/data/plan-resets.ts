@@ -1,4 +1,4 @@
-import type { PlanResetEvent, Snapshot } from "./types";
+import type { PlanPromo, PlanResetEvent, Snapshot } from "./types";
 
 /**
  * Limit resets: now and then a lab refills everyone's weekly allowance early (OpenAI's Codex has done it 69 times since
@@ -31,6 +31,8 @@ import type { PlanResetEvent, Snapshot } from "./types";
  *   eligible account has, and the visitor can say how many they hold (`fableResets` on an index).
  * - **OpenAI banked reset**: applying it restarts the week at a time Priors cannot see, so it is worth the average 0.5 of an
  *   allowance; it does not move the clock the regular resets are measured on. A `both` event is a regular reset plus a banked one.
+ * A promotion (`promos`: Claude's 2x usage over the 2026 holidays) is not a reset: every plan price counts it while it runs, whether resets
+ * are counted or not, and stops at its stated end (Adam, 2026-12-21). `livePromo` says which one is running; `subscriptionPrices` applies it.
  * Not counted: resets only some users got ("affected users" after an incident).
  * The window is a rolling 30 days, so the adjustment moves with the news.
  */
@@ -63,6 +65,20 @@ export interface ResetOptions {
   /** Fable 5.2 grants the subscriber holds (1 to 3). */
   fableResets?: number;
 }
+
+/** The promotion running at `asOf`. */
+export function livePromo(promos: PlanPromo[] | undefined, asOf: number): PlanPromo | undefined {
+  return promos?.find((p) => Date.parse(p.from) <= asOf && asOf < Date.parse(p.until));
+}
+/** What each lab's running promotion does, as of the snapshot: the lab's own plans go `multiple` times as far. */
+export function livePlanPromos(snapshot: Snapshot): { labId: string; plan: string; promo: PlanPromo }[] {
+  const asOf = Date.parse(snapshot.generatedAt) || Date.parse(`${snapshot.date}T23:59:59Z`);
+  return (snapshot.planResets ?? []).flatMap((r) => { const promo = livePromo(r.promos, asOf); return promo ? [{ labId: r.labId, plan: r.plan, promo }] : []; });
+}
+/** How a lab's running promotion applies to one plan: only the lab's own plans, by name ("Claude Max 5x", never "Devin Pro"). */
+export const promoOn = (promos: ReturnType<typeof livePlanPromos>, labId: string | undefined, plan: string): PlanPromo | undefined => promos.find((p) => p.labId === labId && plan.startsWith(`${p.plan} `))?.promo;
+/** The last day of a promotion where its times are stated (Pacific): "Jan 3". */
+export const promoEnd = (p: PlanPromo, month: "short" | "long" = "short") => new Date(Date.parse(p.until) - 1).toLocaleDateString("en-US", { month, day: "numeric", timeZone: "America/Los_Angeles" });
 
 /**
  * Extra allowances the counted resets in the window gave a subscriber who spends every allowance, in the allowance of the

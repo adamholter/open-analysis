@@ -3,7 +3,6 @@ import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { factsOf, type BenchmarkFacts, type TestSet } from "@/data/benchmark-facts";
 import { familyOpenWeights } from "@/data/open-weights";
-import { themeById } from "@/lib/page-presets";
 import type { Benchmark, Lab, Model, Observation, Snapshot, Variant } from "@/data/types";
 import taskAccess from "../../config/task-access.json";
 
@@ -19,11 +18,11 @@ export interface ModelResult {
   harness?: string;
 }
 
+/** One result on a benchmark: a model at one reasoning level. */
 export interface BenchmarkRow {
   modelId: string;
   name: string;
   labId: string;
-  color: string;
   effort: string;
   value: number;
   costUsd?: number;
@@ -71,9 +70,6 @@ export function snapshot(): Snapshot {
   cachedSnap ??= JSON.parse(gunzipSync(readFileSync(path.join(process.cwd(), "data/snapshot.json.gz"))).toString("utf8")) as Snapshot;
   return cachedSnap;
 }
-
-const LAB_COLORS = themeById("aa")!.labColors!;
-export const labColor = (labId: string) => LAB_COLORS[labId] ?? LAB_COLORS.other;
 
 const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : undefined);
 
@@ -172,21 +168,27 @@ export function modelResults(modelId: string): ModelResult[] {
   return out;
 }
 
-/** One row per model (its best result) for a benchmark, best first. O(results of benchmark). */
-export function benchmarkRows(benchmarkId: string): BenchmarkRow[] {
+/** Every result on a benchmark, best first. */
+export function benchmarkResults(benchmarkId: string): BenchmarkRow[] {
   const { obsByBenchmark, benchmarksById, variantsById, modelsById } = snapshotIndex();
   const b = benchmarksById.get(benchmarkId);
-  const obs = obsByBenchmark.get(benchmarkId);
-  if (!b || !obs) return [];
-  const best = new Map<string, BenchmarkRow>();
-  for (const o of obs) {
+  if (!b) return [];
+  const out: BenchmarkRow[] = [];
+  for (const o of obsByBenchmark.get(benchmarkId) ?? []) {
     const v = variantsById.get(o.variantId), m = v && modelsById.get(v.modelId);
     if (!v || !m) continue;
-    const prev = best.get(m.id);
-    if (prev && (b.higherIsBetter ? prev.value >= o.value : prev.value <= o.value)) continue;
-    best.set(m.id, { modelId: m.id, name: m.name, labId: m.labId, color: labColor(m.labId), effort: v.effort, value: o.value, costUsd: o.costUsd, harness: o.harness, sourceUrl: o.sourceUrl });
+    out.push({
+      modelId: m.id, name: m.name, labId: m.labId, effort: v.effort, value: +o.value.toPrecision(6), sourceUrl: o.sourceUrl,
+      ...(o.costUsd != null ? { costUsd: +o.costUsd.toPrecision(4) } : {}), ...(o.harness ? { harness: o.harness } : {}),
+    });
   }
-  return [...best.values()].sort((x, y) => (b.higherIsBetter ? y.value - x.value : x.value - y.value));
+  return out.sort((x, y) => (b.higherIsBetter ? y.value - x.value : x.value - y.value));
+}
+
+/** One row per model (its best result) for a benchmark, best first. */
+export function benchmarkRows(benchmarkId: string): BenchmarkRow[] {
+  const seen = new Set<string>();
+  return benchmarkResults(benchmarkId).filter((r) => !seen.has(r.modelId) && !!seen.add(r.modelId));
 }
 
 export function modelFacts(modelId: string): ModelFacts | undefined {
@@ -339,8 +341,4 @@ export function publisherOf(b: Pick<Benchmark, "sourceId" | "url" | "community" 
     if (host) return host;
   } catch { /* ignore */ }
   return b.sourceId;
-}
-
-export function hostOf(url: string): string {
-  try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; }
 }

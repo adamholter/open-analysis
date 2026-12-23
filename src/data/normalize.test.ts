@@ -81,6 +81,14 @@ const cases: Record<string, [string, string, string | undefined][]> = {
     // Vals drops Meta's brand: its "Wonder Full" landed on an orphan model instead of Muse Wonder Full.
     ["Wonder Full", "aa-muse-wonder-full", undefined],
     ["Wonder", "aa-muse-wonder", undefined],
+    // SWE-sweep puts OpenAI's codename first and drops "GPT".
+    ["Astra 6.2 (max)", "gpt-6.2-astra", "max"],
+    ["Luna 5.6", "gpt-5.6-luna", undefined],
+    ["Terra 6.1 (max)", "gpt-6.1-terra", "max"],
+    // Subquadratic's Savant: LLM Chess writes the slug with its effort, GameFeel drops the version.
+    ["subq-savant-1.4-high", "subq-savant-1.4", "high"],
+    ["SubQ Savant 1.4", "subq-savant-1.4", undefined],
+    ["SubQ Savant", "subq-savant-1.4", undefined],
   ],
   "reads each family's plain id, and keeps the id a model was first listed under": [
     ["Kimi K2.6", "kimi-k2.6", undefined],
@@ -195,6 +203,26 @@ describe("a tier named in the label is its own model", () => {
     expect(id("GLM-5.3 FlashX")).toBe("glm-5.3-flashx");
     expect(id("GLM-5.3 Flash")).toBe("glm-5.3-flash");
     expect(id("GLM-5.3")).toBe("glm-5.3");
+  });
+  it("keeps Kimi K3.2 Flash apart from a bare Kimi K3.2, while Pro stays the base", () => {
+    for (const label of ["Kimi K3.2 Flash", "kimi-k3-2-flash", "moonshotai/kimi-k3.2-flash", "MoonshotAI: Kimi K3.2 Flash"]) expect(normalizeLabel(label)).toMatchObject({ ok: true, modelId: "kimi-k3.2-flash", modelName: "Kimi K3.2 Flash", labId: "moonshot" });
+    expect(normalizeLabel("Kimi K3.2 Flash (Max)")).toMatchObject({ modelId: "kimi-k3.2-flash", effort: "max" });
+    expect(normalizeLabel("kimi-k3.2-flash-high")).toMatchObject({ modelId: "kimi-k3.2-flash", effort: "high" });
+    expect(id("Kimi K3.2")).toBe("kimi-k3.2");
+    expect(id("Kimi K3.1 Pro (Max)")).toBe("kimi-k3.1");
+    expect(id("kimi-k2.7-code")).toBe("kimi-k2.7-code");
+  });
+  it("keeps Mistral 5 Nano and Mistral 5 Flash apart, however a board writes them", () => {
+    for (const label of ["Mistral 5 Nano", "Mistral 5.0 Nano", "mistral-5-0-nano", "mistralai/mistral-5-nano", "mistral: mistral 5 nano", "Mistral 5 Nano Preview"]) expect(normalizeLabel(label)).toMatchObject({ ok: true, modelId: "mistral-5-nano", modelName: "Mistral 5 Nano", labId: "mistral" });
+    for (const label of ["Mistral 5 Flash", "Mistral 5.0 Flash", "mistral-5-0-flash", "mistralai/mistral-5-flash", "Mistral: Mistral 5 Flash", "Mistral 5 Flash Preview"]) expect(normalizeLabel(label)).toMatchObject({ ok: true, modelId: "mistral-5-flash", modelName: "Mistral 5 Flash", labId: "mistral" });
+    expect(normalizeLabel("Mistral 5 Flash Preview (Max)")).toMatchObject({ modelId: "mistral-5-flash", effort: "max" });
+    expect(normalizeLabel("mistral-5-flash-high")).toMatchObject({ modelId: "mistral-5-flash", effort: "high" });
+    expect(normalizeLabel("Mistral 5 Nano (Max)", "max")).toMatchObject({ modelId: "mistral-5-nano", effort: "max" });
+    // Tiers written before the version are unchanged.
+    expect(id("Mistral Medium 3.5", "high")).toBe("mistral-medium-3.5");
+    expect(id("Mistral Small 4")).toBe("mistral-small-4");
+    expect(id("Mistral Large 4")).toBe("mistral-large-4");
+    expect(id("mistral-large-2411")).toBe("mistral-large-2411");
   });
 });
 

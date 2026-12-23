@@ -3,12 +3,12 @@
  */
 import { computeIndex, selectVariants, type IndexConfig, type RankedVariant } from "@/engine";
 import { hasSubscriptionPrices } from "@/data/task-metrics";
-import type { Benchmark, BenchmarkCategory, Lab, Snapshot } from "@/data/types";
+import type { Benchmark, BenchmarkCategory, Snapshot } from "@/data/types";
+import { benchmarkQuality, NOT_SERIOUS } from "@/onboarding/quality";
 import { metricPanels, type MetricPoint } from "@/lib/metrics";
 import {
   accessOf,
-  benchmarkFacts,
-  hostOf,
+  benchmarkRows,
   isSuperseded,
   modelFacts,
   OPEN_INDEX,
@@ -145,8 +145,8 @@ export interface BenchmarkChart {
   community: boolean;
   unit: string;
   higherIsBetter: boolean;
-  updated?: string;
   models: number;
+  quality: number;
   description: string;
   access?: Access;
   points: CompactPoint[];
@@ -159,7 +159,7 @@ export const benchmarkCharts = (): BenchmarkCharts => cached("benchmarks", () =>
   const snap = snapshot();
   const { variantsById, modelsById, obsByBenchmark } = snapshotIndex();
   const recent = recentModels(snap);
-  const cov = coverage(snap, recent);
+  const cov = coverage(snap, recent), quality = qualityScores();
   const models: ChartModel[] = [], slot = new Map<string, number>();
   const modelSlot = (id: string) => {
     let idx = slot.get(id);
@@ -188,11 +188,11 @@ export const benchmarkCharts = (): BenchmarkCharts => cached("benchmarks", () =>
     const access = accessOf(b);
     charts.push({
       id: b.id, name: b.name, category: b.category, categories: categoriesOf(b), publisher: publisherOf(b), community: !!b.community, unit: b.unit,
-      higherIsBetter: b.higherIsBetter, updated: b.lastUpdated, models: b.community ? new Set(points.map((p) => p[0])).size : recentCount,
+      higherIsBetter: b.higherIsBetter, quality: quality.get(b.id) ?? 0, models: b.community ? new Set(points.map((p) => p[0])).size : recentCount,
       description: b.description, ...(access ? { access } : {}), points,
     });
   }
-  return { models, charts: charts.sort((a, b) => b.models - a.models) };
+  return { models, charts: charts.sort((a, b) => b.quality - a.quality || b.models - a.models) };
 });
 
 /** Metric panels (time per task, latency, output tokens, speed, cost) on the Open Index ranking. */
@@ -206,8 +206,6 @@ export const metricViews = () => cached("metrics", () => {
   const cost = ranked.filter((r) => r.costUsd != null && r.costUsd > 0).map((r) => ({ x: r.costUsd!, r: slim(r) }));
   return { panels, speed, cost };
 });
-
-export const labs = (): Lab[] => snapshot().labs;
 
 /** A model as the shared picker sees it: best Open Index level, coverage, cost and speed. */
 export interface CatModel {
@@ -237,7 +235,7 @@ export interface ShellMeta {
 }
 
 export interface ShellCatalog extends ShellMeta {
-  labs: { id: string; name: string; color: string }[];
+  labs: { id: string; name: string }[];
   models: CatModel[];
 }
 
@@ -299,7 +297,7 @@ export const shellCatalog = (): ShellCatalog => cached("shell-catalog", () => {
   return {
     asOf: snap.date, indexSize: idx.length, benchmarkCount: primaryCount, communityCount, totalModels,
     catalogCount: models.length, defaultShownCount,
-    labs: snap.labs.filter((l) => usedLabs.has(l.id)).map((l) => ({ id: l.id, name: l.name, color: l.color })),
+    labs: snap.labs.filter((l) => usedLabs.has(l.id)).map((l) => ({ id: l.id, name: l.name })),
     models,
   };
 });
@@ -349,72 +347,45 @@ export const searchIndex = (): SearchIndex => cached("search-index", () => {
   return { labs, models, benchmarks };
 });
 
-/** Rich directory item for /benchmarks. */
+/** Priors' benchmark quality score, 0 to 100: how useful a benchmark is for telling current models apart. */
+export const qualityScores = () => cached("quality", () => new Map(benchmarkQuality(snapshot()).map((q) => [q.id, Math.round(q.score)])));
+
+/** One row of /benchmarks, with what its card shows. */
 export interface BenchDirItem {
   id: string;
   name: string;
-  category: string;
   categories: string[];
   publisher: string;
-  host: string;
+  url: string;
   description: string;
   models: number;
-  leader?: { id: string; name: string; labId: string };
+  quality: number;
+  unit: string;
+  /** Best result of the top five models: [model id, name, lab, value]. */
+  top: [string, string, string, number][];
   community?: boolean;
   access?: Access;
-  grading?: string;
   cost?: boolean;
   updated?: string;
-  inIndex?: boolean;
   superseded?: boolean;
   variantOf?: string;
-  splits?: number;
 }
 
 export const benchmarkDirectory = (): BenchDirItem[] => cached("bench-dir", () => {
-  const snap = snapshot();
-  const { obsByBenchmark, variantsById, modelsById, splitsByParent } = snapshotIndex();
-  const indexIds = new Set(OPEN_INDEX.benchmarks.map((x) => x.id));
-  const out: BenchDirItem[] = [];
-  for (const b of snap.benchmarks) {
-    if (b.proxy) continue;
-    const obs = obsByBenchmark.get(b.id);
-    if (!obs?.length) continue;
-    const seen = new Set<string>();
-    let bestVal = b.higherIsBetter ? -Infinity : Infinity;
-    let bestModelId: string | undefined;
-    let hasCost = false;
-    for (const o of obs) {
-      const v = variantsById.get(o.variantId);
-      if (!v) continue;
-      seen.add(v.modelId);
-      if (o.costUsd != null && o.costUsd > 0) hasCost = true;
-      if (b.higherIsBetter ? o.value > bestVal : o.value < bestVal) {
-        bestVal = o.value;
-        bestModelId = v.modelId;
-      }
-    }
-    const leaderModel = bestModelId ? modelsById.get(bestModelId) : undefined;
-    const facts = benchmarkFacts(b);
+  const quality = qualityScores();
+  return snapshot().benchmarks.filter((b) => !b.proxy).flatMap((b): BenchDirItem[] => {
+    const rows = benchmarkRows(b.id);
+    if (!rows.length) return [];
     const access = accessOf(b);
-    const sup = isSuperseded(b);
-    const splits = splitsByParent.get(b.id)?.length ?? 0;
-    out.push({
-      id: b.id, name: b.name, category: b.category, categories: categoriesOf(b),
-      publisher: publisherOf(b), host: hostOf(b.url), description: b.description, models: seen.size,
-      ...(leaderModel ? { leader: { id: leaderModel.id, name: leaderModel.name, labId: leaderModel.labId } } : {}),
-      ...(b.community ? { community: true } : {}),
-      ...(access ? { access } : {}),
-      ...(facts.grading ? { grading: facts.grading } : {}),
-      ...(hasCost ? { cost: true } : {}),
-      ...(b.lastUpdated ? { updated: b.lastUpdated } : {}),
-      ...(indexIds.has(b.id) ? { inIndex: true } : {}),
-      ...(sup ? { superseded: true } : {}),
-      ...(b.variantOf ? { variantOf: b.variantOf } : {}),
-      ...(splits ? { splits } : {}),
-    });
-  }
-  return out.sort((a, b) => Number(Boolean(b.inIndex)) - Number(Boolean(a.inIndex)) || Number(Boolean(b.community)) - Number(Boolean(a.community)) || b.models - a.models);
+    return [{
+      id: b.id, name: b.name, categories: categoriesOf(b), publisher: publisherOf(b), url: b.url, description: b.description,
+      models: rows.length, quality: quality.get(b.id) ?? 0, unit: b.unit,
+      top: rows.slice(0, 5).map((r) => [r.modelId, r.name, r.labId, +r.value.toPrecision(5)]),
+      ...(b.community ? { community: true } : {}), ...(access ? { access } : {}),
+      ...(rows.some((r) => r.costUsd) ? { cost: true } : {}), ...(b.lastUpdated ? { updated: b.lastUpdated } : {}),
+      ...(isSuperseded(b) ? { superseded: true } : {}), ...(b.variantOf ? { variantOf: b.variantOf } : {}),
+    }];
+  }).sort((a, b) => b.quality - a.quality || b.models - a.models);
 });
 
 /** One benchmark's results for the catalog's models: [model index, best value, its level, cost per task?]. */
@@ -428,6 +399,8 @@ export interface ScoreBench {
   publisher: string;
   community?: boolean;
   access?: Access;
+  /** Not a serious benchmark: listed, never put forward. */
+  joke?: true;
   description: string;
   cells: ScoreCell[];
 }
@@ -455,7 +428,7 @@ export const scoreTable = (): ScoreBench[] => cached("scores", () => {
     out.push({
       id: b.id, name: b.name, category: b.category, unit: b.unit, higher: b.higherIsBetter,
       publisher: publisherOf(b), ...(b.community ? { community: true } : {}), ...(access ? { access } : {}),
-      description: b.description, cells: [...cells.values()],
+      ...(NOT_SERIOUS.has(b.id) ? { joke: true as const } : {}), description: b.description, cells: [...cells.values()],
     });
   }
   return out.sort((a, b) => b.cells.length - a.cells.length);

@@ -1,479 +1,240 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { IconCheck, IconLink, IconLock, IconPlus, IconRotate, IconX } from "@tabler/icons-react";
-import type { CapabilityData, HomeData } from "@/lib/bars";
-import type { BenchmarkChart, BenchmarkCharts, ChartModel, ScoreBench } from "@/lib/views";
-import { categoryDescription, categoryLabel } from "@/lib/categories";
-import { loadAllBenchmarks, loadAllCaps, loadScoreTable } from "@/lib/client-data";
+import type { BenchCardData, HomeCharts, HomeData } from "@/lib/bars";
+import type { ScoreBench } from "@/lib/views";
+import { categoryLabel } from "@/lib/categories";
+import { loadCapabilities, loadCharts, loadHome, loadScores, useData } from "@/lib/client-data";
+import { decodeChart } from "@/lib/decode";
 import { money, moneyAxis, rate, score, secs, unitFormats } from "@/lib/format";
 import { blend, decodePicks, encodePicks, type Pick } from "@/lib/blend";
-import { useLightDismiss } from "@/lib/useLightDismiss";
-import { BarCard, ChartCard, HBars, Info, saveCsv, savePng, type Bar } from "./Bars";
-import { RankCard } from "./RankColumns";
-import { Scatter, ScatterCard, type Point } from "./Scatter";
-import { useSelection } from "./Selection";
+import { barsPng, ChartMenu, Info, Pop, saveCsv, Seg, svgPng, type Bar, type Sort } from "./chart";
+import { labColor } from "@/lib/lab-colors";
+import { RankBars, ShowAll, useBars } from "./RankBars";
+import { Go } from "./Go";
+import { ModelsButton } from "./ModelPicker";
+import { Scatter, type Point } from "./Scatter";
 import { SearchBox } from "./SearchBox";
+import { SectionBar } from "./SectionBar";
+import { useSelection } from "./Selection";
 
-/* ---------- Open Index ---------- */
-export function IndexSection({ data }: { data: HomeData["index"] }) {
+const SECTIONS = [
+  { id: "open-index", label: "Open Index" }, { id: "cost", label: "Cost and speed" }, { id: "capabilities", label: "Capabilities" },
+  { id: "your-index", label: "Your index" }, { id: "benchmarks", label: "Benchmarks" }, { id: "community", label: "Community" },
+];
+
+function Section({ id, title, info, end, tabs, children }: { id: string; title: ReactNode; info?: string; end?: ReactNode; tabs?: ReactNode; children: ReactNode }) {
   return (
-    <RankCard
-      id="open-index"
-      title="Open Index"
-      rows={data.bars}
-      format={score}
-      max={100}
-      valueName="Open Index"
-      desc={<>Equal-weight average of {data.size} independent benchmarks · higher is better · <Link href="/methodology">Methodology</Link></>}
-      info={`Benchmarks: ${data.benchmarks.map((b) => b.name).join(", ")}. Click any column to open its model page.`}
-    />
+    <section id={id} className="oa-sec">
+      <div className="oa-sec-h"><h2>{title}{info && <Info text={info} />}</h2><div className="oa-sec-e">{end}</div></div>
+      {tabs}
+      {children}
+    </section>
   );
 }
 
-/* ---------- Cost & Speed (unified Priors-style chart tabs) ---------- */
-type MetricTab = "cost" | "time" | "speed" | "latency";
-
-export function CostSpeed({ cost, time, speed, latency }: {
-  cost: HomeData["cost"];
-  time: Bar[];
-  speed: Bar[];
-  latency: Bar[];
-}) {
-  const [tab, setTab] = useState<MetricTab>("cost");
-  const [basis, setBasis] = useState<"api" | "sub">("api");
-  const hasSub = cost.sub.length > 0;
-  const activeCost = basis === "sub" && hasSub ? cost.sub : cost.api;
-  const costPoints: Point[] = useMemo(
-    () => activeCost.filter((b) => b.pick != null).map((b) => ({ key: b.key, modelId: b.modelId, name: b.name, labId: b.labId, effort: b.effort, releaseDate: b.releaseDate, x: b.value, y: b.pick! })),
-    [activeCost],
-  );
-  const timePoints: Point[] = useMemo(
-    () => time.filter((b) => b.pick != null && b.value > 0).map((b) => ({ key: b.key, modelId: b.modelId, name: b.name, labId: b.labId, effort: b.effort, releaseDate: b.releaseDate, x: b.value, y: b.pick! })),
-    [time],
-  );
-
-  const tabs: [MetricTab, string, boolean][] = [
-    ["cost", "Cost per task", cost.api.length > 0],
-    ["time", "Time per task", time.length > 0],
-    ["speed", "Output speed", speed.length > 0],
-    ["latency", "Latency", latency.length > 0],
-  ];
-
-  const basisSwitch = hasSub ? (
-    <div className="oa-seg" role="group" aria-label="Pricing basis">
-      <button type="button" aria-pressed={basis === "api"} onClick={() => setBasis("api")} title="API list prices per task">API prices</button>
-      <button type="button" aria-pressed={basis === "sub"} onClick={() => setBasis("sub")} title="Effective cost per task on each lab's subscription plan">Subscription</button>
-    </div>
-  ) : null;
-
+/** Tabs on a wide screen, a menu on a phone. */
+function Tabs<T extends string>({ value, options, onChange, label }: { value: T; options: [T, string][]; onChange: (v: T) => void; label: string }) {
   return (
-    <div className="oa-stack">
-      <div className="oa-tabrow">
-        <div className="oa-tabs" role="tablist" aria-label="Cost and speed metrics">
-          {tabs.filter(([, , ok]) => ok).map(([id, label]) => (
-            <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{label}</button>
-          ))}
-        </div>
-        {tab === "cost" && basisSwitch}
-      </div>
-
-      {tab === "cost" && (
-        <div className="oa-stack">
-          <ScatterCard
-            id="cost-vs-intelligence"
-            title={basis === "sub" ? "Open Index vs. subscription cost per task" : "Open Index vs. API cost per task"}
-            points={costPoints}
-            xName={basis === "sub" ? "Subscription cost per task" : "API cost per task"}
-            yName="Open Index"
-            formatX={moneyAxis}
-            height={420}
-            desc="Up and to the left is better · dotted line marks the Pareto frontier"
-            info={basis === "sub" ? "Effective cost per task on each lab's subscription plan, from Priors' measured plan usage." : "Measured cost to complete an Open Index task at API list prices, not per-token price."}
-          />
-          <BarCard
-            id="cost-per-task"
-            title={basis === "sub" ? "Subscription cost per task" : "API cost per task"}
-            rows={activeCost}
-            better="lower"
-            format={money}
-            axis={moneyAxis}
-            canLog
-            valueName="Cost per task (USD)"
-            desc={basis === "sub" ? "Effective task cost on each lab's subscription plan · lower is better" : "Measured cost per task at API list prices · lower is better"}
-          />
-        </div>
-      )}
-
-      {tab === "time" && (
-        <div className="oa-stack">
-          <ScatterCard
-            id="time-vs-intelligence"
-            title="Open Index vs. time per task"
-            points={timePoints}
-            xName="Time per task"
-            yName="Open Index"
-            formatX={secs}
-            height={400}
-            desc="Up and to the left is better · includes reasoning time"
-          />
-          <BarCard
-            id="time-per-task"
-            title="Time per task"
-            rows={time}
-            better="lower"
-            format={secs}
-            axis={secs}
-            canLog
-            valueName="Seconds per task"
-            desc="End-to-end time to finish a task, thinking included · lower is better"
-          />
-        </div>
-      )}
-
-      {tab === "speed" && (
-        <BarCard
-          id="output-speed"
-          title="Output speed"
-          rows={speed}
-          better="higher"
-          format={rate}
-          valueName="Tokens per second"
-          desc="Tokens per second while answering · higher is better"
-          info="Measured by Artificial Analysis on each lab's API."
-        />
-      )}
-
-      {tab === "latency" && (
-        <BarCard
-          id="time-to-first-token"
-          title="Time to first token"
-          rows={latency}
-          better="lower"
-          format={secs}
-          axis={secs}
-          canLog
-          valueName="Seconds"
-          desc="Seconds until the first answer token · lower is better"
-          info="Reasoning models think before outputting tokens, so latency includes thinking time."
-        />
-      )}
+    <div className="oa-tabs">
+      <div role="tablist" aria-label={label}>{options.map(([v, name]) => <button key={v} type="button" role="tab" aria-selected={v === value} onClick={() => onChange(v)}>{name}</button>)}</div>
+      <select className="oa-select" aria-label={label} value={value} onChange={(e) => onChange(e.target.value as T)}>{options.map(([v, name]) => <option key={v} value={v}>{name}</option>)}</select>
     </div>
   );
 }
 
-/* ---------- Capabilities (lazy-loads tabs 2..12 from /data/caps.json) ---------- */
-export function Capabilities({ tabs, initial }: { tabs: HomeData["capTabs"]; initial: CapabilityData | null }) {
-  const [active, setActive] = useState(initial?.id ?? tabs[0]?.id);
-  const [all, setAll] = useState<CapabilityData[] | null>(initial ? [initial] : null);
-  const [loading, setLoading] = useState(false);
-
-  const pick = (id: string) => {
-    setActive(id);
-    if (all?.some((c) => c.id === id)) return;
-    setLoading(true);
-    loadAllCaps().then((list) => { setAll(list); setLoading(false); }).catch(() => setLoading(false));
+function useBarChart({ id, title, rows, higher = true, format, max }: { id: string; title: string; rows: Bar[]; higher?: boolean; format: (v: number) => string; max?: number }) {
+  const [sort, setSort] = useState<Sort>("value"), { bars, total } = useBars(rows, higher, sort);
+  return {
+    menu: <ChartMenu id={id} title={title} sort={sort} onSort={setSort} onPng={() => barsPng(title, bars, format, labColor)} onCsv={() => saveCsv(title, ["model", "reasoning level", title], bars.map((b) => [b.name, b.effort, b.value]))} />,
+    chart: <><RankBars bars={bars} format={format} max={max} /><ShowAll total={total} /></>,
   };
+}
 
-  const cap = all?.find((c) => c.id === active) ?? initial;
-  const meta = tabs.find((t) => t.id === active) ?? tabs[0];
-  if (!meta) return null;
+function OpenIndex({ rows, size }: { rows: Bar[]; size: number }) {
+  const { menu, chart } = useBarChart({ id: "open-index", title: "Open Index", rows, format: score });
+  return <Section id="open-index" title="Open Index" end={<><Link href="/methodology" className="oa-quiet">Average of {size} benchmarks</Link>{menu}</>}>{chart}</Section>;
+}
 
+/* ---------- cost and speed ---------- */
+type Metric = "cost" | "time" | "speed" | "latency";
+const METRICS: Record<Metric, { name: string; format: (v: number) => string; axis: (v: number) => string; higher?: boolean; info: string }> = {
+  cost: { name: "Cost per task", format: money, axis: moneyAxis, info: "What one Open Index task cost to run, thinking included." },
+  time: { name: "Time per task", format: secs, axis: secs, info: "Start to finish on one task, thinking included." },
+  speed: { name: "Output speed", format: rate, axis: rate, higher: true, info: "Tokens per second while answering, measured by Artificial Analysis." },
+  latency: { name: "Latency", format: secs, axis: secs, info: "Seconds until the first answer token, thinking included. Measured by Artificial Analysis." },
+};
+
+function CostSpeed({ charts }: { charts: HomeCharts }) {
+  const sel = useSelection();
+  const [metric, setMetric] = useState<Metric>("cost"), [basis, setBasis] = useState<"api" | "sub">("api"), [view, setView] = useState<"scatter" | "bars">("scatter");
+  const m = METRICS[metric], svg = useRef<SVGSVGElement>(null);
+  const rows = metric === "cost" ? (basis === "sub" && charts.costSub.length ? charts.costSub : charts.cost) : charts[metric];
+  const name = metric === "cost" && basis === "sub" ? "Cost per task on a subscription" : m.name;
+  const points: Point[] = useMemo(() => sel.rows(rows.filter((b) => b.pick != null && b.value > 0), (a, b) => a.pick! > b.pick!).map((b) => ({ ...b, x: b.value, y: b.pick! })), [sel, rows]);
+  const bars = useBarChart({ id: "cost", title: name, rows, higher: !!m.higher, format: m.format }), scatter = view === "scatter" && !m.higher;
   return (
-    <div className="oa-stack">
-      <div className="oa-tabs" role="tablist" aria-label="Capabilities">
-        {tabs.map((c) => (
-          <button key={c.id} type="button" role="tab" aria-selected={c.id === active} title={c.description} onClick={() => pick(c.id)}>
-            {c.name}
-          </button>
-        ))}
-      </div>
-      {cap && cap.id === active ? (
-        <>
-          <RankCard
-            key={cap.id}
-            id={`cap-${cap.id}`}
-            title={`${cap.name} index`}
-            rows={cap.bars}
-            format={score}
-            max={100}
-            valueName={`${cap.name} index`}
-            desc={<>{cap.description}. Average of {cap.benchmarks.length} benchmarks.</>}
-          />
-          <div className="oa-blist">
-            {cap.benchmarks.map((b) => (
-              <Link key={b.id} href={`/benchmarks/${b.id}`} className="oa-bitem" title={b.description}>
-                <b>{b.name}{b.access === "closed" && <IconLock size={11} stroke={2} className="oa-lock" aria-label="Private test set" />}</b>
-                <small>{b.publisher} · {Math.round(b.share)}% weight</small>
-                <span>{b.description}</span>
-              </Link>
-            ))}
-          </div>
-        </>
-      ) : (
-        <div className="oa-card"><div className="oa-chempty" style={{ height: 300 }}>{loading ? `Loading ${meta.name}…` : "Select a capability."}</div></div>
-      )}
-    </div>
+    <Section
+      id="cost" title="Cost and speed" info={m.info}
+      tabs={<div className="oa-tabrow">
+        <Tabs label="Metric" value={metric} options={(Object.keys(METRICS) as Metric[]).filter((k) => charts[k].length).map((k) => [k, METRICS[k].name])} onChange={setMetric} />
+        {metric === "cost" && charts.costSub.length > 0 && <Seg label="Prices" value={basis} options={[["api", "API"], ["sub", "Subscription"]]} onChange={setBasis} />}
+      </div>}
+      end={<>
+        {!m.higher && <Seg label="Chart" value={view} options={[["scatter", "Against score"], ["bars", "Bars"]]} onChange={setView} />}
+        {scatter ? <ChartMenu id="cost" title={name} onPng={() => svgPng(`Open Index against ${name.toLowerCase()}`, svg.current)} onCsv={() => saveCsv(name, ["model", "reasoning level", "Open Index", name], points.map((p) => [p.name, p.effort, p.y, p.x]))} /> : bars.menu}
+      </>}
+    >
+      {scatter ? <Scatter points={points} xName={name} yName="Open Index" formatX={m.axis} svgRef={svg} /> : bars.chart}
+    </Section>
   );
 }
 
-/* ---------- Build your index (lazy-loads full /data/scores.json on demand) ---------- */
+/* ---------- capabilities ---------- */
+function Capabilities({ tabs, first }: { tabs: HomeData["caps"]; first: HomeData["cap"] }) {
+  const sel = useSelection(), [at, setAt] = useState(first.id), [asked, setAsked] = useState(false);
+  const all = useData(loadCapabilities, asked || !sel.isDefault), cap = all?.find((c) => c.id === at) ?? (at === first.id ? first : null);
+  const { menu, chart } = useBarChart({ id: "capabilities", title: tabs.find((t) => t.id === at)!.name, rows: cap?.bars ?? [], format: score });
+  return (
+    <Section id="capabilities" title="Capabilities" end={menu} tabs={<Tabs label="Capability" value={at} options={tabs.map((t) => [t.id, t.name])} onChange={(id) => { setAsked(true); setAt(id); }} />}>
+      {cap ? <>{chart}<p className="oa-from">Average of {cap.benchmarks.map((b, i) => <span key={b.id}>{i > 0 && ", "}<Go href={`/benchmarks/${b.id}`}>{b.name}</Go></span>)}</p></> : <div className="oa-none tall" />}
+    </Section>
+  );
+}
+
+/* ---------- your index ---------- */
 const STORE = "oa:your-index";
-const STARTER = ["aa-terminalbench-v4-1", "arc-agi-2", "simplebench"];
 
-export function usePicks(initialScores: ScoreBench[]) {
-  const [scores, setScores] = useState<ScoreBench[]>(initialScores);
-  const [fullLoaded, setFullLoaded] = useState(false);
-  const [picks, setPicks] = useState<Pick[]>(() => STARTER.map((id) => ({ id, w: 1 })));
-  const [loaded, setLoaded] = useState(false);
-
-  const ensureFull = useCallback(() => {
-    if (fullLoaded) return;
-    loadScoreTable().then((all) => { setScores(all); setFullLoaded(true); }).catch(() => {});
-  }, [fullLoaded]);
-
+/** The visitor's own benchmarks and weights: from the link, else saved here, else a starting set. Results of any beyond that set load when needed. */
+export function usePicks(starters: ScoreBench[], start: string[]) {
+  const initial = useMemo(() => start.map((id) => ({ id, w: 1 })), [start]);
+  const [picks, setPicks] = useState<Pick[]>(initial), [want, setWant] = useState(false);
+  const scores = useData(loadScores, want) ?? starters;
   useEffect(() => {
-    const fromUrl = decodePicks(new URL(window.location.href).searchParams.get("yi"));
-    let saved: Pick[] = [];
-    try { saved = JSON.parse(localStorage.getItem(STORE) ?? "[]") as Pick[]; } catch { /* ignore */ }
-    const start = fromUrl.length ? fromUrl : saved.length ? saved : STARTER.map((id) => ({ id, w: 1 }));
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate saved/URL picks once on mount
-    setPicks(start);
-    setLoaded(true);
-    const known = new Set(initialScores.map((b) => b.id));
-    if (start.some((p) => !known.has(p.id))) ensureFull();
-  }, [initialScores, ensureFull]);
-
+    let saved = decodePicks(new URL(window.location.href).searchParams.get("yi"));
+    if (!saved.length) try { saved = JSON.parse(localStorage.getItem(STORE) ?? "[]") as Pick[]; } catch { /* unreadable */ }
+    if (!saved.length) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the saved picks are only known in the browser
+    setPicks(saved);
+    if (saved.some((p) => !start.includes(p.id))) setWant(true);
+  }, [start]);
   const update = useCallback((next: Pick[]) => {
     setPicks(next);
     try { localStorage.setItem(STORE, JSON.stringify(next)); } catch { /* private mode */ }
   }, []);
-
-  return { scores, picks, setPicks: update, loaded, fullLoaded, ensureFull };
+  return { scores, picks, setPicks: update, reset: () => update(initial), load: () => setWant(true), custom: JSON.stringify(picks) !== JSON.stringify(initial) };
 }
 
-function BenchmarkChooser({ scores, picks, setPicks, onOpen }: { scores: ScoreBench[]; picks: Pick[]; setPicks: (p: Pick[]) => void; onOpen: () => void }) {
-  const sel = useSelection();
-  const [open, setOpen] = useState(false);
-  const [q, setQ] = useState("");
-  const deferredQ = useDeferredValue(q);
-  const root = useRef<HTMLDivElement>(null);
-  useLightDismiss(root, useCallback(() => setOpen(false), []));
-  const on = new Set(picks.map((p) => p.id));
-  const s = deferredQ.trim().toLowerCase();
-  const list = scores.filter((b) => sel.benchOk(b.access) && (!s || `${b.name} ${b.publisher} ${categoryLabel(b.category)}`.toLowerCase().includes(s)));
-  const toggle = (id: string) => setPicks(on.has(id) ? picks.filter((p) => p.id !== id) : [...picks, { id, w: 1 }]);
+function BenchmarkChooser({ scores, picks, setPicks, reset, onOpen }: { scores: ScoreBench[]; picks: Pick[]; setPicks: (p: Pick[]) => void; reset: () => void; onOpen: () => void }) {
+  const [q, setQ] = useState(""), on = new Set(picks.map((p) => p.id)), s = q.trim().toLowerCase();
+  const list = scores.filter((b) => !s || `${b.name} ${b.publisher} ${categoryLabel(b.category)}`.toLowerCase().includes(s)).sort((a, b) => Number(on.has(b.id)) - Number(on.has(a.id)));
   return (
-    <div ref={root} className="oa-pwrap">
-      <button type="button" className="oa-pbtn" aria-expanded={open} onClick={() => { if (!open) onOpen(); setOpen(!open); }}>
-        <span>Benchmarks · <b>{picks.length}</b></span>
-      </button>
-      {open && (
-        <div className="oa-picker" data-align="left" role="dialog" aria-label="Choose benchmarks" style={{ maxHeight: 440 }}>
-          <div className="oa-ppad"><SearchBox value={q} onChange={setQ} placeholder="Search benchmarks, publishers, categories" label="Search benchmarks" autoFocus /></div>
-          <div className="oa-pscroll">
-            <div className="oa-plist">
-              {list.slice(0, 120).map((b) => {
-                const ticked = on.has(b.id);
-                return (
-                  <button key={b.id} type="button" role="checkbox" aria-checked={ticked} className="oa-pmodel" data-state={ticked ? "on" : "off"} onClick={() => toggle(b.id)} title={b.description}>
-                    <i className="oa-cb" data-state={ticked ? "on" : "off"} aria-hidden="true">{ticked && <IconCheck size={11} stroke={3} />}</i>
-                    <span>{b.name}{b.access === "closed" && <IconLock size={11} stroke={2} className="oa-lock" aria-label="Private test set" />}</span>
-                    <small>{categoryLabel(b.category)} · {b.cells.length}</small>
-                  </button>
-                );
-              })}
-              {!list.length && <p className="oa-pnote">No benchmark matches.</p>}
-            </div>
-          </div>
-          <div className="oa-pfoot" style={{ gridTemplateColumns: "1fr 1fr" }}>
-            <button type="button" onClick={() => setPicks([])} disabled={!picks.length}><IconX size={14} stroke={1.7} aria-hidden="true" />Clear</button>
-            <button type="button" onClick={() => setPicks(STARTER.map((id) => ({ id, w: 1 })))}><IconRotate size={14} stroke={1.7} aria-hidden="true" />Starter set</button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function BuildIndex({ initialScores }: { initialScores: ScoreBench[] }) {
-  const sel = useSelection();
-  const { scores, picks, setPicks, loaded, ensureFull } = usePicks(initialScores);
-  const [copied, setCopied] = useState(false);
-  const svg = useRef<SVGSVGElement | null>(null);
-  const byId = useMemo(() => new Map(scores.map((b) => [b.id, b])), [scores]);
-  const models = sel.catalog.models;
-  const blended = useMemo(() => blend(scores, picks), [scores, picks]);
-  const visible = blended.filter((b) => { const m = models[b.model]; return m && sel.visible(m.id); });
-  const bars: Bar[] = visible
-    .map((b) => { const m = models[b.model]; return { key: m.id, modelId: m.id, name: m.name, labId: m.labId, effort: "default", value: +b.score.toFixed(1), releaseDate: m.releaseDate, tip: [`Results on ${b.have} of ${picks.length} benchmarks`] }; })
-    .sort((a, b) => b.value - a.value)
-    .slice(0, sel.bars === "all" ? undefined : 15);
-  const costBars: Bar[] = visible
-    .filter((b) => b.cost != null)
-    .map((b) => { const m = models[b.model]; return { key: m.id, modelId: m.id, name: m.name, labId: m.labId, effort: "default", value: b.cost!, releaseDate: m.releaseDate }; })
-    .sort((a, b) => a.value - b.value)
-    .slice(0, sel.bars === "all" ? undefined : 13);
-  const points: Point[] = visible
-    .filter((b) => b.cost != null && b.cost > 0)
-    .map((b) => { const m = models[b.model]; return { key: m.id, modelId: m.id, name: m.name, labId: m.labId, effort: "default", x: b.cost!, y: b.score }; });
-
-  const share = () => {
-    const url = new URL(window.location.href);
-    url.searchParams.set("yi", encodePicks(picks));
-    url.hash = "your-index";
-    navigator.clipboard?.writeText(url.toString()).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1400); }, () => {});
-  };
-  const setW = (id: string, w: number) => setPicks(picks.map((p) => (p.id === id ? { ...p, w } : p)));
-  const total = picks.reduce((s, p) => s + p.w, 0) || 1;
-
-  return (
-    <div className="oa-stack">
-      <ChartCard
-        id="your-index"
-        title="Your index"
-        models
-        desc="Pick benchmarks and weights; each model is scored on 0-100 and averaged. Saved locally."
-        info="Percent benchmarks stay as published; other units scale between the lowest and highest model."
-        extra={<><BenchmarkChooser scores={scores} picks={picks} setPicks={setPicks} onOpen={ensureFull} /><button type="button" className="oa-btn sm" onClick={share} disabled={!picks.length}><IconLink size={14} stroke={1.7} aria-hidden="true" />{copied ? "Copied" : "Share"}</button></>}
-        onPng={() => savePng(svg.current, "Your index")}
-        onCsv={() => saveCsv("Your index", ["rank", "model", "score"], bars.map((b, i) => [i + 1, b.name, b.value]))}
-      >
-        <div className="oa-wchips" aria-label="Benchmarks and weights">
-          {picks.map((p) => {
-            const b = byId.get(p.id);
-            return b && (
-              <span key={p.id} className="oa-wchip" title={b.description}>
-                <b>{b.name}</b>
-                <small>{Math.round((100 * p.w) / total)}%</small>
-                <select aria-label={`Weight of ${b.name}`} value={p.w} onChange={(e) => setW(p.id, +e.target.value)}>
-                  {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>×{n}</option>)}
-                </select>
-                <button type="button" onClick={() => setPicks(picks.filter((x) => x.id !== p.id))} aria-label={`Remove ${b.name}`}><IconX size={12} stroke={2} /></button>
-              </span>
-            );
-          })}
-          {loaded && !picks.length && <span className="oa-muted">No benchmarks picked yet.</span>}
-        </div>
-        <HBars bars={bars} rows={sel.bars === "all" ? 0 : 12} format={score} max={100} aria="Your index by model" svgRef={svg} empty={picks.length ? "No selected model has results on these benchmarks." : "Pick benchmarks to build your index."} />
-      </ChartCard>
-      {costBars.length > 0 && (
-        <div className="oa-grid2">
-          <ChartCard title="Your index: cost per task" desc="Weighted across results that report a cost · lower is better" models={false}>
-            <HBars bars={costBars} rows={sel.bars === "all" ? 0 : 10} format={money} aria="Cost per task for your index" empty="None of these results reports a cost." />
-          </ChartCard>
-          <ChartCard title="Your index vs. cost" desc="Up and to the left is better" models={false}>
-            <Scatter points={points} xName="Cost per task" yName="Your index" formatX={moneyAxis} height={320} log />
-          </ChartCard>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ---------- Benchmarks grid (initial 12 SSR, loads /data/benchmarks.json on category click or Show all) ---------- */
-export function decode(models: ChartModel[], c: BenchmarkChart): Bar[] {
-  return c.points.map(([i, effort, value]) => {
-    const m = models[i];
-    return { key: `${m.id}@${effort}`, modelId: m.id, name: m.name, labId: m.labId, effort, value, ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}) };
-  });
-}
-
-function BenchCard({ c, bars }: { c: BenchmarkChart; bars: Bar[] }) {
-  const sel = useSelection();
-  const f = unitFormats(c.unit);
-  const n = new Set(sel.rows(bars).map((b) => b.modelId)).size;
-  return (
-    <BarCard
-      small models={false} id={`b-${c.id}`} limit={8} rows={bars} better={c.higherIsBetter ? "higher" : "lower"}
-      format={f.value} axis={f.axis} max={f.max} title={c.name} valueName={c.name}
-      extra={<span className="oa-cnote" title="Selected models with a result">{n} of {sel.shownCount}</span>}
-      desc={<><Link href={`/benchmarks/${c.id}`}>{c.publisher}</Link> · {categoryLabel(c.category)}{c.access === "closed" && <> · <IconLock size={11} stroke={2} className="oa-lock" aria-label="Private test set" /> private</>}{c.community && <span className="oa-badge">Community</span>}</>}
-      info={c.description}
-    />
-  );
-}
-
-export function Benchmarks({ data, initial = 12 }: { data: HomeData["benchmarks"]; initial?: number }) {
-  const sel = useSelection();
-  const [cat, setCat] = useState<string | null>(null);
-  const [limit, setLimit] = useState(initial);
-  const [full, setFull] = useState<BenchmarkCharts | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  const ensureFull = useCallback(() => {
-    if (full || loading) return;
-    setLoading(true);
-    loadAllBenchmarks().then((d) => { setFull(d); setLoading(false); }).catch(() => setLoading(false));
-  }, [full, loading]);
-
-  const source = full ?? data.initial;
-  const all = useMemo(() => source.charts.filter((c) => !c.community).map((c) => ({ c, bars: decode(source.models, c) })), [source]);
-  const live = all.filter((x) => sel.benchOk(x.c.access));
-  const shown = live.filter((x) => !cat || x.c.categories.includes(cat));
-  const totalCount = full ? shown.length : cat ? (data.categoryCounts.find(([k]) => k === cat)?.[1] ?? shown.length) : data.totalPrimary;
-
-  return (
-    <div className="oa-stack">
-      <div className="oa-tabs" role="tablist" aria-label="Benchmark categories">
-        <button type="button" role="tab" aria-selected={!cat} onClick={() => { setCat(null); setLimit(initial); }}>All <small>{data.totalPrimary}</small></button>
-        {data.categoryCounts.map(([c, n]) => (
-          <button key={c} type="button" role="tab" aria-selected={cat === c} title={categoryDescription(c)} onClick={() => { setCat(c); setLimit(initial); ensureFull(); }}>
-            {categoryLabel(c)} <small>{n}</small>
+    <Pop label="Choose benchmarks" className="oa-btn" panel="oa-picker" onOpen={onOpen} face={<><IconPlus size={15} stroke={1.8} aria-hidden="true" />Benchmarks</>}>{() => <>
+      <div className="oa-ppad"><SearchBox value={q} onChange={setQ} placeholder="Search benchmarks" label="Search benchmarks" autoFocus /></div>
+      <div className="oa-pscroll">
+        {list.slice(0, 80).map((b) => (
+          <button key={b.id} type="button" role="checkbox" aria-checked={on.has(b.id)} className="oa-pmodel" data-state={on.has(b.id) ? "on" : "off"} onClick={() => setPicks(on.has(b.id) ? picks.filter((p) => p.id !== b.id) : [...picks, { id: b.id, w: 1 }])}>
+            <i className="oa-cb" data-state={on.has(b.id) ? "on" : "off"} aria-hidden="true">{on.has(b.id) && <IconCheck size={11} stroke={3} />}</i>
+            <span>{b.name}{b.access === "closed" && <IconLock size={12} stroke={1.8} className="oa-lock" aria-label="Private test set" />}</span><small>{categoryLabel(b.category)}</small>
           </button>
         ))}
+        {!list.length && <p className="oa-pnote">No benchmark matches.</p>}
       </div>
-      <p className="oa-muted oa-catdesc">{cat ? categoryDescription(cat) : "Current benchmarks with results for at least 8 recent models. Click any card's publisher link or bar for full results."}</p>
-      {loading && !shown.length ? (
-        <div className="oa-card"><div className="oa-chempty" style={{ height: 220 }}>Loading benchmarks…</div></div>
-      ) : !shown.length ? (
-        <p className="oa-muted">No benchmark matches the active filters. <button type="button" className="oa-link" onClick={sel.reset}>Reset models</button></p>
-      ) : (
-        <div className="oa-grid2">{shown.slice(0, limit).map((x) => <BenchCard key={x.c.id} {...x} />)}</div>
-      )}
-      {totalCount > limit && (
-        <div className="oa-center">
-          <button type="button" className="oa-btn" onClick={() => { ensureFull(); setLimit((l) => l + 24); }}>
-            {loading ? "Loading…" : `Show more (${Math.min(limit, shown.length)} of ${totalCount})`}
-          </button>
-        </div>
-      )}
-    </div>
+      <div className="oa-pfoot">
+        <button type="button" onClick={() => setPicks([])} disabled={!picks.length}>Clear</button>
+        <button type="button" onClick={reset}><IconRotate size={14} stroke={1.7} aria-hidden="true" />Reset</button>
+      </div>
+    </>}</Pop>
   );
 }
 
-/* ---------- Community ---------- */
-export function Community({ data }: { data: BenchmarkCharts }) {
-  const list = useMemo(() => data.charts.filter((c) => c.community), [data]);
-  const [at, setAt] = useState(list[0]?.id);
-  const [q, setQ] = useState("");
-  const c = list.find((x) => x.id === at) ?? list[0];
-  const bars = useMemo(() => (c ? decode(data.models, c) : []), [c, data.models]);
-  if (!c) return <div className="oa-card"><p className="oa-muted">No community benchmarks yet. <Link href="/contribute">Add the first one</Link>.</p></div>;
-  const f = unitFormats(c.unit);
-  const s = q.trim().toLowerCase();
+function YourIndex({ starters }: { starters: ScoreBench[] }) {
+  const sel = useSelection(), start = useMemo(() => starters.map((s) => s.id), [starters]);
+  const { scores, picks, setPicks, reset, load } = usePicks(starters, start);
+  const [view, setView] = useState<"score" | "cost" | "both">("score"), [copied, setCopied] = useState(false), [all, setAll] = useState(false);
+  const svg = useRef<SVGSVGElement>(null), byId = useMemo(() => new Map(scores.map((b) => [b.id, b])), [scores]);
+  const rows = useMemo(() => blend(scores, picks).flatMap((b) => {
+    const m = sel.catalog.models[b.model];
+    return m && sel.visible(m.id) ? [{ key: m.id, modelId: m.id, name: m.name, labId: m.labId, effort: "default", releaseDate: m.releaseDate, value: +b.score.toFixed(2), cost: b.cost, ...(b.have < picks.length ? { note: `${b.have}/${picks.length}`, tip: `Measured on ${b.have} of ${picks.length} benchmarks` } : {}) }] : [];
+  }).sort((a, b) => b.value - a.value), [scores, picks, sel]);
+  const priced = rows.filter((r) => r.cost != null && r.cost > 0), kept = (view === "cost" ? priced : rows).slice(0, all ? undefined : 12);
+  const bars = view === "cost" ? kept.map((r) => ({ ...r, value: r.cost! })).sort((a, b) => a.value - b.value) : kept, total = picks.reduce((s, p) => s + p.w, 0) || 1;
+  const share = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("yi", encodePicks(picks)); url.hash = "your-index";
+    navigator.clipboard?.writeText(url.toString()).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1400); }, () => {});
+  };
   return (
-    <div className="oa-comm">
-      <BarCard
-        key={c.id} id={`community-${c.id}`} title={c.name} rows={bars} better={c.higherIsBetter ? "higher" : "lower"}
-        format={f.value} axis={f.axis} max={f.max} valueName={c.name}
-        desc={<>By {c.publisher} · {categoryLabel(c.category)} · <Link href={`/benchmarks/${c.id}`}>All results</Link></>}
-        info={c.description}
-      />
-      <aside className="oa-card oa-crail" aria-label="Community benchmarks">
-        <h3>Community benchmarks <small>{list.length}</small></h3>
-        {list.length > 3 && <SearchBox value={q} onChange={setQ} placeholder="Search community benchmarks" label="Search community benchmarks" />}
-        <div className="oa-crlist">
-          {list.filter((x) => !s || `${x.name} ${x.publisher}`.toLowerCase().includes(s)).map((x) => (
-            <button key={x.id} type="button" aria-current={x.id === c.id || undefined} onClick={() => setAt(x.id)} title={x.description}>
-              <b>{x.name}</b><small>{x.publisher} · {x.models} models</small>
-            </button>
-          ))}
-        </div>
-        <Link href="/contribute" className="oa-btn sm"><IconPlus size={14} stroke={1.8} aria-hidden="true" />Add a benchmark</Link>
-      </aside>
-    </div>
+    <Section id="your-index" title="Your index" info="Percentages count as published. Other scores are scaled between the worst and best model." end={<>
+      {priced.length > 0 && <Seg label="Chart" value={view} options={[["score", "Score"], ["cost", "Cost"], ["both", "Score against cost"]]} onChange={setView} />}
+      <ChartMenu title="Your index" onPng={() => (view === "both" ? svgPng("Your index against cost", svg.current) : barsPng("Your index", bars, view === "cost" ? money : score, labColor))} onCsv={() => saveCsv("Your index", ["model", "score", "cost per task"], rows.map((r) => [r.name, r.value, r.cost]))} />
+    </>}>
+      <div className="oa-chips">
+        {picks.map((p) => {
+          const b = byId.get(p.id);
+          return b && (
+            <span key={p.id} className="oa-chip">
+              <Go href={`/benchmarks/${p.id}`}>{b.name}</Go>
+              <select aria-label={`Weight of ${b.name}`} value={p.w} onChange={(e) => setPicks(picks.map((x) => (x.id === p.id ? { ...x, w: +e.target.value } : x)))}>{[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{Math.round((100 * n) / (total - p.w + n))}%</option>)}</select>
+              <button type="button" onClick={() => setPicks(picks.filter((x) => x.id !== p.id))} aria-label={`Remove ${b.name}`}><IconX size={13} stroke={2} /></button>
+            </span>
+          );
+        })}
+        <BenchmarkChooser scores={scores} picks={picks} setPicks={setPicks} reset={reset} onOpen={load} />
+        {picks.length > 0 && <button type="button" className="oa-btn" onClick={share}><IconLink size={15} stroke={1.7} aria-hidden="true" />{copied ? "Copied" : "Share"}</button>}
+      </div>
+      {!picks.length ? <p className="oa-none tall">Add a benchmark to start.</p> : !sel.catalogLoaded ? <div className="oa-none tall" />
+        : view === "both" ? <Scatter points={priced.map((r) => ({ ...r, x: r.cost!, y: r.value }))} xName="Cost per task" yName="Your index" formatX={moneyAxis} svgRef={svg} />
+        : <><RankBars bars={bars} format={view === "cost" ? money : score} />{(view === "cost" ? priced : rows).length > 12 && <button type="button" className="oa-more" onClick={() => setAll(!all)}>{all ? "Show top 12" : `Show all ${(view === "cost" ? priced : rows).length}`}</button>}</>}
+    </Section>
   );
 }
 
-export { Info };
+/* ---------- benchmarks ---------- */
+function BenchCard({ c }: { c: BenchCardData }) {
+  const f = unitFormats(c.unit);
+  return (
+    <article className="oa-bcard">
+      <h3><Go href={`/benchmarks/${c.id}`}>{c.name}</Go></h3><p>{c.publisher}</p>
+      <RankBars layout="rows" bars={c.rows} format={f.value} max={f.max} empty="None of these models has a result." />
+    </article>
+  );
+}
+
+function Benchmarks({ data, count }: { data: HomeData["benchmarks"]; count: number }) {
+  const sel = useSelection(), [cat, setCat] = useState("all"), wide = cat !== "all" || !sel.isDefault, all = useData(loadCharts, wide);
+  const cards = useMemo(() => (wide && all ? all.charts.filter((c) => !c.community && (cat === "all" || c.categories.includes(cat))).flatMap((c): BenchCardData[] => {
+    const rows = sel.rows(decodeChart(all.models, c), (a, b) => (c.higherIsBetter ? a.value > b.value : a.value < b.value)).sort((a, b) => (c.higherIsBetter ? b.value - a.value : a.value - b.value));
+    return rows.length ? [{ id: c.id, name: c.name, publisher: c.publisher, category: c.category, unit: c.unit, higher: c.higherIsBetter, rows: rows.slice(0, 5) }] : [];
+  }).sort((a, b) => Number(b.rows.length >= 5) - Number(a.rows.length >= 5)).slice(0, 9) : cat === "all" ? data.cards : null), [wide, all, cat, sel, data.cards]);
+  return (
+    <Section id="benchmarks" title="Benchmarks" end={<>
+      <select className="oa-select" aria-label="Category" value={cat} onChange={(e) => setCat(e.target.value)}><option value="all">All categories</option>{data.categories.map((c) => <option key={c} value={c}>{categoryLabel(c)}</option>)}</select>
+      <Link href={cat === "all" ? "/benchmarks" : `/benchmarks?c=${cat}`} className="oa-btn">All {cat === "all" ? count : categoryLabel(cat).toLowerCase()} benchmarks</Link>
+    </>}>
+      {cards ? <div className="oa-bgrid">{cards.map((c) => <BenchCard key={c.id} c={c} />)}</div> : <div className="oa-none tall" />}
+    </Section>
+  );
+}
+
+function Community({ cards }: { cards: BenchCardData[] }) {
+  return (
+    <Section id="community" title="Community benchmarks" end={<Link href="/contribute" className="oa-btn"><IconPlus size={15} stroke={1.8} aria-hidden="true" />Add yours</Link>}>
+      <div className="oa-bgrid">{cards.map((c) => <BenchCard key={c.id} c={c} />)}</div>
+    </Section>
+  );
+}
+
+export function Home({ data }: { data: HomeData }) {
+  const sel = useSelection(), charts = useData(loadHome, !sel.isDefault) ?? data.charts;
+  return <>
+    <SectionBar items={SECTIONS}><ModelsButton onOpen={() => { void loadHome(); void loadCapabilities(); }} /></SectionBar>
+    <OpenIndex rows={charts.index} size={data.size} />
+    <CostSpeed charts={charts} />
+    <Capabilities tabs={data.caps} first={data.cap} />
+    <YourIndex starters={data.starters} />
+    <Benchmarks data={data.benchmarks} count={data.stats.benchmarks} />
+    <Community cards={data.benchmarks.community} />
+  </>;
+}

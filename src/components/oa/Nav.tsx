@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-const ITEMS = [["/", "Overview"], ["/models", "Models"], ["/benchmarks", "Benchmarks"], ["/compare", "Compare"], ["/methodology", "Methodology"]] as const;
+const ITEMS = [["/", "Rankings"], ["/models", "Models"], ["/benchmarks", "Benchmarks"], ["/compare", "Compare"], ["/methodology", "Methods"]] as const;
 
 /** Main navigation; the current section is marked. */
 export function Nav() {

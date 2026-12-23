@@ -1,13 +1,8 @@
-import { ZINC, ZINC_DARK } from "@/lib/oa-theme";
-
-/** A lab's color in light and dark mode, for server-rendered elements (CSS picks one by theme). */
-export function labDot(labId: string): React.CSSProperties {
-  const light = ZINC.labColors?.[labId] ?? ZINC.labColors?.other ?? "#71717A";
-  const dark = ZINC_DARK.labColors?.[labId] ?? ZINC_DARK.labColors?.other ?? "#A1A1AA";
-  return { "--l": light, "--d": dark } as React.CSSProperties;
-}
-
-export function labHex(labId: string, dark = false): string {
-  const map = dark ? ZINC_DARK.labColors : ZINC.labColors;
-  return map?.[labId] ?? map?.other ?? (dark ? "#A1A1AA" : "#71717A");
-}
+/**
+ * A lab's mark color as a CSS variable. `src/app/lab-colors.css` (written by scripts/build-public-data.ts) holds the light and dark value of each.
+ * `tone` counts the lab's other models already in the picture, so two models of one lab stay apart.
+ */
+export const labColor = (labId: string, tone = 0) => {
+  const color = `var(--lab-${labId}, var(--lab-other))`;
+  return tone ? `color-mix(in oklab, ${color} ${tone === 1 ? 55 : 32}%, var(--bg))` : color;
+};

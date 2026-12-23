@@ -1,142 +1,51 @@
 "use client";
 import { useState } from "react";
-import { useLabColor } from "./palette";
+import { labColor } from "@/lib/lab-colors";
 
-export interface RadarSeries {
-  key: string;
-  name: string;
-  labId: string;
-  values: Record<string, number | undefined>;
-  dashed?: boolean;
-  neutral?: boolean;
-}
+export interface RadarSeries { key: string; name: string; labId?: string; tone?: number; values: Record<string, number | undefined> }
 
-/** Wrap a category name into at most two clean lines so axis labels never clip or collide. */
-function wrapLabel(name: string, maxChars = 13): string[] {
-  if (name.length <= maxChars) return [name];
-  const words = name.split(/\s+/);
-  if (words.length === 1) return [name];
-  let best = 1, bestDiff = Infinity;
-  for (let i = 1; i < words.length; i++) {
-    const a = words.slice(0, i).join(" "), b = words.slice(i).join(" ");
-    const diff = Math.abs(a.length - b.length) + Math.max(0, Math.max(a.length, b.length) - maxChars) * 2;
-    if (diff < bestDiff) { bestDiff = diff; best = i; }
-  }
-  return [words.slice(0, best).join(" "), words.slice(best).join(" ")];
+/** A name on at most two lines of similar length. */
+function twoLines(name: string): string[] {
+  const words = name.split(" ");
+  if (name.length <= 12 || words.length === 1) return [name];
+  let best = [name], width = Infinity;
+  for (let i = 1; i < words.length; i++) { const l = [words.slice(0, i).join(" "), words.slice(i).join(" ")], w = Math.max(l[0].length, l[1].length); if (w < width) { width = w; best = l; } }
+  return best;
 }
 
 /**
- * Capability radar: wrapped axis labels that never clip, missing axes skipped cleanly (never drawn as zero),
- * optional field median reference ring, and hover readout per axis.
+ * Capability scores from the center out. A series with no lab is the field median, drawn as a grey area. An axis a model has no score on is
+ * skipped, never drawn as zero. With `notes`, each name carries its own line of text; with `onPick`, the names are buttons.
  */
-export function Radar({ axes, series, size = 340, labels = true }: {
-  axes: { id: string; name: string }[];
-  series: RadarSeries[];
-  size?: number;
-  labels?: boolean;
-}) {
-  const labColor = useLabColor();
-  const [hovAxis, setHovAxis] = useState<string | null>(null);
-  // Keep only axes where at least one non-neutral series has a real value (avoids empty dead spokes).
-  const active = axes.filter((ax) => series.some((s) => !s.neutral && s.values[ax.id] != null));
-  const usedAxes = active.length >= 3 ? active : axes;
-  const n = usedAxes.length;
+export function Radar({ axes, series, notes, onPick }: { axes: { id: string; name: string }[]; series: RadarSeries[]; notes?: Record<string, string>; onPick?: (id: string) => void }) {
+  const [on, setOn] = useState<string | null>(null);
+  const used = axes.filter((a) => series.some((s) => s.labId && s.values[a.id] != null)), n = used.length;
   if (n < 3) return null;
-
-  const wrapped = usedAxes.map((ax) => wrapLabel(ax.name));
-  const longest = Math.max(...wrapped.flat().map((l) => l.length));
-  const padX = labels ? Math.max(76, Math.min(118, longest * 6.4 + 14)) : 12;
-  const padY = labels ? 36 : 12;
-  const r = Math.max(64, Math.round(size / 2 - padY));
-  const width = Math.round(r * 2 + padX * 2);
-  const height = Math.round(r * 2 + padY * 2);
-  const cx = width / 2, cy = height / 2;
-
-  const at = (i: number, v: number): [number, number] => {
-    const a = -Math.PI / 2 + (2 * Math.PI * i) / n;
-    const d = (r * Math.max(0, Math.min(100, v))) / 100;
-    return [cx + d * Math.cos(a), cy + d * Math.sin(a)];
-  };
-
-  /** Build closed path across ONLY the measured axes (skipping undefined axes cleanly instead of dipping to 0). */
-  const polyPoints = (s: RadarSeries) => {
-    const pts: { x: number; y: number; i: number; v: number }[] = [];
-    usedAxes.forEach((ax, i) => {
-      const v = s.values[ax.id];
-      if (v != null && Number.isFinite(v)) {
-        const [x, y] = at(i, v);
-        pts.push({ x, y, i, v });
-      }
-    });
-    return pts;
-  };
-
-  const hov = hovAxis ? usedAxes.find((a) => a.id === hovAxis) : null;
-
+  const R = 150, W = 560, H = 400, cx = W / 2, cy = H / 2;
+  const top = Math.min(100, Math.ceil(Math.max(...series.flatMap((s) => used.map((a) => s.values[a.id] ?? 0))) / 20) * 20);
+  const at = (i: number, v: number) => { const a = -Math.PI / 2 + (2 * Math.PI * i) / n, d = (R * Math.min(top, Math.max(0, v))) / top; return [cx + d * Math.cos(a), cy + d * Math.sin(a)] as const; };
+  const line = (s: RadarSeries) => used.flatMap((a, i) => { const v = s.values[a.id]; return v == null ? [] : [at(i, v).map((x) => x.toFixed(1)).join(",")]; }).join(" ");
+  const axis = used.find((a) => a.id === on);
   return (
-    <div className="oa-radar-wrap" onMouseLeave={() => setHovAxis(null)}>
-      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="oa-svg oa-radar" role="img" aria-label={`Capability radar: ${series.filter((s) => !s.neutral).map((s) => s.name).join(", ")}`}>
-        {[25, 50, 75, 100].map((t) => (
-          <g key={t}>
-            <polygon className="oa-grid" fill="none" points={usedAxes.map((_, i) => at(i, t).join(",")).join(" ")} />
-            {labels && t < 100 && <text className="oa-note" x={cx + 4} y={cy - (r * t) / 100 + 3} textAnchor="start">{t}</text>}
-          </g>
-        ))}
-        {usedAxes.map((ax, i) => {
-          const [x, y] = at(i, 100);
-          const [lx, ly] = at(i, 114);
-          const anchor = Math.abs(lx - cx) < 10 ? "middle" : lx > cx ? "start" : "end";
-          const lines = wrapped[i];
-          const topY = ly - ((lines.length - 1) * 12) / 2 + 4;
-          const isHov = hovAxis === ax.id;
+    <div className="oa-radar" onPointerLeave={() => setOn(null)}>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Capabilities of ${series.filter((s) => s.labId).map((s) => s.name).join(", ")}`}>
+        {[0.25, 0.5, 0.75, 1].map((t) => <circle key={t} className="g" cx={cx} cy={cy} r={R * t} />)}
+        {used.map((a, i) => { const [x, y] = at(i, top); return <line key={a.id} className="g" x1={cx} y1={cy} x2={x} y2={y} />; })}
+        {series.map((s) => (s.labId
+          ? <g key={s.key} style={{ color: labColor(s.labId, s.tone) }}><polygon points={line(s)} fill="currentColor" fillOpacity={series.length > 3 ? 0.04 : 0.09} stroke="currentColor" strokeWidth={2} strokeLinejoin="round" />{used.map((a, i) => { const v = s.values[a.id]; if (v == null) return null; const [x, y] = at(i, v); return <circle key={a.id} cx={x} cy={y} r={on === a.id ? 5 : 3.2} fill="currentColor" />; })}</g>
+          : <polygon key={s.key} className="m" points={line(s)} />))}
+        {used.map((a, i) => {
+          const [dx, dy] = at(i, top), ux = (dx - cx) / R, uy = (dy - cy) / R, lines = twoLines(a.name), note = notes?.[a.id], rows = lines.length + (note ? 1 : 0);
+          const x = cx + ux * (R + 16), y = cy + uy * (R + 20) + 4 - ((rows - 1) * 14 * (1 - uy)) / 2, anchor = Math.abs(ux) < 0.15 ? "middle" : ux > 0 ? "start" : "end";
           return (
-            <g key={ax.id} className="oa-rspoke" data-on={isHov || undefined} onMouseEnter={() => setHovAxis(ax.id)}>
-              <line className="oa-grid" x1={cx} y1={cy} x2={x} y2={y} strokeOpacity={isHov ? 1 : 0.7} />
-              {labels && (
-                <text className={isHov ? "oa-rlabel on" : "oa-rlabel"} x={lx} y={topY} textAnchor={anchor}>
-                  {lines.map((ln, k) => <tspan key={k} x={lx} dy={k === 0 ? 0 : 12.5}>{ln}</tspan>)}
-                </text>
-              )}
-            </g>
-          );
-        })}
-        {series.map((s) => {
-          const pts = polyPoints(s);
-          if (pts.length < 3) return null;
-          const c = s.neutral ? "var(--grey)" : labColor(s.labId);
-          return (
-            <g key={s.key}>
-              <polygon
-                points={pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ")}
-                fill={s.neutral ? "none" : c}
-                fillOpacity={s.neutral ? 0 : 0.14}
-                stroke={c}
-                strokeWidth={s.neutral ? 1.3 : 2}
-                strokeDasharray={s.dashed || s.neutral ? "4 3" : undefined}
-                strokeOpacity={s.neutral ? 0.65 : 1}
-              />
-              {!s.neutral && pts.map((p) => (
-                <circle key={p.i} cx={p.x} cy={p.y} r={hovAxis === usedAxes[p.i].id ? 4.5 : 3} fill={c} onMouseEnter={() => setHovAxis(usedAxes[p.i].id)} />
-              ))}
-            </g>
+            <text key={a.id} x={x} y={y} textAnchor={anchor} data-on={on === a.id || undefined} role={onPick && "button"} tabIndex={onPick && 0} onPointerEnter={() => setOn(a.id)} onClick={() => onPick?.(a.id)} onKeyDown={(e) => { if (e.key === "Enter") onPick?.(a.id); }}>
+              {lines.map((l, k) => <tspan key={k} x={x} dy={k ? 14 : 0}>{l}</tspan>)}{note && <tspan className="v" x={x} dy={15}>{note}</tspan>}
+            </text>
           );
         })}
       </svg>
-      {hov && (
-        <div className="oa-rtip">
-          <b>{hov.name}</b>
-          {series.map((s) => {
-            const v = s.values[hov.id];
-            return (
-              <span key={s.key} className="oa-rtip-row">
-                <i style={{ background: s.neutral ? "var(--grey)" : labColor(s.labId) }} />
-                <span>{s.name}</span>
-                <b>{v != null ? v.toFixed(1) : "–"}</b>
-              </span>
-            );
-          })}
-        </div>
-      )}
+      {axis && <div className="oa-tip"><b>{axis.name}</b>{series.map((s) => <div key={s.key} className="k"><i style={{ background: s.labId ? labColor(s.labId, s.tone) : "var(--hair-3)" }} />{s.name}<b>{s.values[axis.id]?.toFixed(1) ?? "–"}</b></div>)}</div>}
+      <div className="oa-legend">{series.map((s) => <span key={s.key}><i style={{ background: s.labId ? labColor(s.labId, s.tone) : "var(--hair-3)" }} />{s.name}</span>)}</div>
     </div>
   );
 }

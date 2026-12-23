@@ -51,28 +51,21 @@ Do not edit open-index.json; joining the Open Index is a separate pull request.`
 
 export default function Contribute() {
   return (
-    <div className="oa-body no-side">
-      <main className="oa-main">
-        <section className="oa-bhead">
-          <h1>Add a benchmark</h1>
-          <p>A community benchmark is one folder with two files: metadata in JSON and results in CSV. Paste the prompt below into your coding agent, fill in the five lines at the top, and open a pull request.</p>
-        </section>
-        <CopyBlock text={PROMPT} />
-        <article className="oa-prose">
-          <h2>Files required</h2>
-          <p><code>community/&lt;id&gt;/benchmark.json</code> defines the benchmark; <code>community/&lt;id&gt;/results.csv</code> holds one row per model and reasoning level. See <a href={`${REPO}/blob/main/CONTRIBUTING.md`}>CONTRIBUTING.md</a> and <a href={`${REPO}/tree/main/community/hearing-bench`}>community/hearing-bench</a> for a working example.</p>
-          <h3>Categories</h3>
-          <p>{SUBMITTABLE.map((c) => `${c.id} (${c.name})`).join(", ")}.</p>
-          <h2>Review rules</h2>
-          <ul>
-            <li>A public page explaining the tasks and grading, linked in <code>url</code>.</li>
-            <li>Original results you ran or publish yourself. No copies of other leaderboards.</li>
-            <li>Automated CI checks every pull request; once merged, the benchmark appears across the site with a Community badge.</li>
-            <li>Joining the Open Index is a separate pull request to <code>open-index.json</code>.</li>
-          </ul>
-          <p>Adding by hand? Run <code>npm install</code> and <code>npm run check:community</code> locally. <Link href="/methodology#community">Read the methodology</Link>.</p>
-        </article>
-      </main>
-    </div>
+    <main className="oa-main">
+      <section className="oa-top">
+        <h1>Add a benchmark</h1>
+        <p>Paste this into your coding agent and fill in the five lines at the top.</p>
+      </section>
+      <CopyBlock text={PROMPT} />
+      <article className="oa-prose">
+        <h2>Rules</h2>
+        <ul>
+          <li>The tasks and scoring need a public page.</li>
+          <li>Submit results you ran or publish yourself, not copies of other leaderboards.</li>
+          <li>Joining the <Link href="/methodology#index">Open Index</Link> is a separate pull request.</li>
+        </ul>
+        <p>To add one by hand, follow <a href={`${REPO}/blob/main/CONTRIBUTING.md`}>CONTRIBUTING.md</a> and copy <a href={`${REPO}/tree/main/community/hearing-bench`}>hearing-bench</a>.</p>
+      </article>
+    </main>
   );
 }

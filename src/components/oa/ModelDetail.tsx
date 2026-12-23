@@ -1,227 +1,79 @@
 "use client";
-import Link from "next/link";
-import { useDeferredValue, useMemo, useState } from "react";
-import { IconLock } from "@tabler/icons-react";
-import type { ModelEffortRow, ModelHighlightRow, ModelResultRow } from "@/lib/bars";
+import { useDeferredValue, useMemo, useState, type CSSProperties } from "react";
+import type { ModelEffortRow, ModelHighlightRow } from "@/lib/bars";
 import { categoryLabel } from "@/lib/categories";
-import { money, rate } from "@/lib/format";
-import { useLabColor } from "./palette";
-import { ModelRadar } from "./ModelRadar";
+import { loadModel, useData, useIdle } from "@/lib/client-data";
+import { money, rate, unitFormats } from "@/lib/format";
+import { labColor } from "@/lib/lab-colors";
+import { levelName, levelText } from "./chart";
+import { Go } from "./Go";
+import { Radar } from "./Radar";
 import { SearchBox } from "./SearchBox";
-import { effortName } from "./ModelPicker";
 
-type Tab = "overview" | "benchmarks" | "efforts";
+const shown = (unit: string, v: number) => `${unitFormats(unit).value(v)}${unit === "percent" ? "%" : ""}`;
+const FIRST = 40;
 
-function fmtScore(unit: string, v: number) {
-  if (unit === "percent") return `${v.toFixed(1)}%`;
-  if (unit === "usd") return money(v);
-  if (unit === "seconds") return `${v.toFixed(v >= 10 ? 0 : 1)}s`;
-  return v.toFixed(unit === "elo" ? 0 : 1);
-}
-
-function HighlightRows({ rows, color }: { rows: ModelHighlightRow[]; color: string }) {
+function Highlights({ title, rows, lab }: { title: string; rows: ModelHighlightRow[]; lab: string }) {
+  if (!rows.length) return null;
   return (
-    <div className="oa-hrows">
+    <section>
+      <h2>{title}</h2>
       {rows.map((r) => (
-        <Link key={r.benchmarkId} href={`/benchmarks/${r.benchmarkId}`} className="oa-hrow">
-          <span className="oa-hname">
-            <b>{r.name}</b>
-            {r.effort !== "default" && <small>{r.effort}</small>}
-          </span>
-          <span className="oa-hval">{fmtScore(r.unit, r.value)}</span>
-          <span className="oa-hrank">#{r.rank}<small>/{r.of}</small></span>
-          <span className="oa-hbar"><i style={{ width: `${Math.max(4, r.pct)}%`, background: color }} /></span>
-        </Link>
+        <Go key={r.benchmarkId} href={`/benchmarks/${r.benchmarkId}`} className="oa-hl" style={{ "--p": `${Math.max(2, r.pct)}%`, "--c": labColor(lab) } as CSSProperties}>
+          <span>{r.name}{levelText(r.effort) && <small>{levelText(r.effort)}</small>}</span><span>{shown(r.unit, r.value)}</span><b>#{r.rank}<small> of {r.of}</small></b><i />
+        </Go>
       ))}
-    </div>
+    </section>
   );
 }
 
-/** Priors-style tabbed Model detail body: Overview (By category radar + Best/Weakest), Benchmarks (searchable), Reasoning & cost. */
-export function ModelDetail({ id, name, labId, axes, caps, capRanks, median, bestAt, weakestAt, effortRows, results }: {
-  id: string;
-  name: string;
-  labId: string;
-  axes: { id: string; name: string }[];
-  caps: Record<string, number>;
-  capRanks: Record<string, [number, number]>;
-  median: Record<string, number>;
-  bestAt: ModelHighlightRow[];
-  weakestAt: ModelHighlightRow[];
-  effortRows: ModelEffortRow[];
-  results: ModelResultRow[];
+type Tab = "overview" | "benchmarks" | "levels";
+
+export function ModelDetail({ id, name, labId, axes, caps, capRanks, median, bestAt, weakestAt, levels, count }: {
+  id: string; name: string; labId: string; axes: { id: string; name: string }[]; caps: Record<string, number>; capRanks: Record<string, [number, number]>; median: Record<string, number>;
+  bestAt: ModelHighlightRow[]; weakestAt: ModelHighlightRow[]; levels: ModelEffortRow[]; count: number;
 }) {
-  const labColor = useLabColor();
-  const color = labColor(labId);
-  const hasOverview = Object.keys(caps).length >= 3 || bestAt.length > 0;
-  const [tab, setTab] = useState<Tab>(hasOverview ? "overview" : "benchmarks");
-  const [q, setQ] = useState("");
-  const deferredQ = useDeferredValue(q);
-  const [cat, setCat] = useState("all");
-  const [showOlder, setShowOlder] = useState(false);
-
-  const cats = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const r of results) {
-      if (!showOlder && r.superseded) continue;
-      for (const c of r.categories) counts.set(c, (counts.get(c) ?? 0) + 1);
-    }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [results, showOlder]);
-
-  const filtered = useMemo(() => {
-    const s = deferredQ.trim().toLowerCase();
-    return results.filter((r) => {
-      if (!showOlder && !s && r.superseded) return false;
-      if (cat !== "all" && !r.categories.includes(cat)) return false;
-      if (s && !`${r.name} ${r.publisher} ${categoryLabel(r.category)}`.toLowerCase().includes(s)) return false;
-      return true;
-    });
-  }, [results, deferredQ, cat, showOlder]);
-
-  const olderCount = useMemo(() => results.filter((r) => r.superseded).length, [results]);
-
-  return (
-    <div className="oa-stack">
-      <div className="oa-tabrow">
-        <div className="oa-tabs" role="tablist" aria-label="Model views">
-          {hasOverview && <button type="button" role="tab" aria-selected={tab === "overview"} onClick={() => setTab("overview")}>Overview</button>}
-          <button type="button" role="tab" aria-selected={tab === "benchmarks"} onClick={() => setTab("benchmarks")}>Benchmarks <small>{results.length}</small></button>
-          {effortRows.length > 0 && <button type="button" role="tab" aria-selected={tab === "efforts"} onClick={() => setTab("efforts")}>Reasoning &amp; cost</button>}
-        </div>
+  const radar = Object.keys(caps).length >= 3, overview = radar || bestAt.length > 0;
+  const [tab, setTab] = useState<Tab>(overview ? "overview" : "benchmarks"), [cat, setCat] = useState("all");
+  const tabs: [Tab, string][] = [...(overview ? [["overview", "Overview"] as [Tab, string]] : []), ["benchmarks", `${count} benchmarks`], ...(levels.length ? [["levels", "Levels and cost"] as [Tab, string]] : [])];
+  const idle = useIdle(), [load] = useState(() => () => loadModel(id)), results = useData(load, tab === "benchmarks" || idle);
+  return <>
+    <div className="oa-ptabs" role="tablist" aria-label="Views">{tabs.map(([t, label]) => <button key={t} type="button" role="tab" aria-selected={t === tab} onClick={() => setTab(t)}>{label}</button>)}</div>
+    {tab === "overview" && (
+      <div className="oa-ov">
+        {radar && <section><h2>By category</h2><Radar axes={axes} notes={Object.fromEntries(Object.entries(caps).map(([k, v]) => [k, `${v.toFixed(1)}${capRanks[k] ? `, #${capRanks[k][0]}` : ""}`]))} series={[{ key: "median", name: "Median model", values: median }, { key: id, name, labId, values: caps }]} onPick={(a) => { setCat(a.replace(/^cap-/, "")); setTab("benchmarks"); }} /></section>}
+        <div><Highlights title="Best at" rows={bestAt} lab={labId} /><Highlights title="Weakest at" rows={weakestAt} lab={labId} /></div>
       </div>
+    )}
+    {tab === "benchmarks" && <Results rows={results} cat={cat} setCat={setCat} />}
+    {tab === "levels" && (
+      <div className="oa-xs"><table className="oa-table">
+        <thead><tr><th>Reasoning level</th><th className="num">Open Index</th><th className="num">API cost per task</th><th className="num">On a subscription</th><th className="num">Tokens/s</th><th className="num">Index benchmarks</th></tr></thead>
+        <tbody>{levels.map((l) => <tr key={l.effort}><td><b>{levelName(l.effort)}</b></td><td className="num"><b>{l.score.toFixed(1)}</b></td><td className="num">{l.costApi != null ? money(l.costApi) : "–"}</td><td className="num">{l.costSub != null ? money(l.costSub) : "–"}</td><td className="num">{l.speed != null ? rate(l.speed) : "–"}</td><td className="num">{l.measured}</td></tr>)}</tbody>
+      </table></div>
+    )}
+  </>;
+}
 
-      {tab === "overview" && (
-        <div className="oa-mp-overview">
-          {Object.keys(caps).length >= 3 && (
-            <div className="oa-card">
-              <div className="oa-chead">
-                <div className="oa-ctitle">
-                  <h3>By category</h3>
-                  <p>Capability index scores against field median</p>
-                </div>
-              </div>
-              <div className="oa-mp-radar">
-                <ModelRadar axes={axes} id={id} name={name} labId={labId} values={caps} median={median} />
-                <div className="oa-legend">
-                  <span><i style={{ background: color }} />{name}</span>
-                  <span><i style={{ background: "var(--grey)", opacity: 0.6 }} />Field median</span>
-                </div>
-              </div>
-              <div className="oa-caplist" style={{ marginTop: 16 }}>
-                {axes.filter((a) => caps[a.id] != null).map((a) => {
-                  const v = caps[a.id], rk = capRanks[a.id];
-                  return (
-                    <button key={a.id} type="button" className="oa-caprow oa-capbtn" onClick={() => { setCat(a.id.replace(/^cap-/, "")); setTab("benchmarks"); }}>
-                      <span>{a.name}</span>
-                      <i><b style={{ width: `${v}%`, background: color }} className="oa-capfill" /></i>
-                      <strong>{v.toFixed(1)}</strong>
-                      <small>{rk ? `#${rk[0]}/${rk[1]}` : ""}</small>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <div className="oa-stack">
-            {bestAt.length > 0 && (
-              <div className="oa-card">
-                <div className="oa-chead"><div className="oa-ctitle"><h3>Best at</h3><p>Highest placements across current benchmarks</p></div></div>
-                <HighlightRows rows={bestAt} color={color} />
-              </div>
-            )}
-            {weakestAt.length > 0 && (
-              <div className="oa-card">
-                <div className="oa-chead"><div className="oa-ctitle"><h3>Weakest at</h3><p>Lowest placements across current benchmarks</p></div></div>
-                <HighlightRows rows={weakestAt} color={color} />
-              </div>
-            )}
-            <div>
-              <button type="button" className="oa-btn" onClick={() => setTab("benchmarks")}>All {results.length} benchmarks</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === "benchmarks" && (
-        <div className="oa-card oa-mt">
-          <div className="oa-mtools">
-            <div style={{ width: 280, maxWidth: "100%" }}>
-              <SearchBox value={q} onChange={setQ} placeholder="Search benchmarks or publishers" label="Search benchmarks" />
-            </div>
-            <select className="oa-select" aria-label="Category" value={cat} onChange={(e) => setCat(e.target.value)}>
-              <option value="all">All categories</option>
-              {cats.map(([c, n]) => <option key={c} value={c}>{categoryLabel(c)} ({n})</option>)}
-            </select>
-            {olderCount > 0 && (
-              <label className="oa-check">
-                <input type="checkbox" checked={showOlder} onChange={(e) => setShowOlder(e.target.checked)} />
-                Older versions &amp; sub-boards ({olderCount})
-              </label>
-            )}
-            <span className="oa-muted" style={{ marginLeft: "auto", fontSize: 12.5 }}>{filtered.length} results</span>
-          </div>
-          <div className="oa-scroll">
-            <table className="oa-table">
-              <thead>
-                <tr><th>Benchmark</th><th>Category</th><th>Publisher</th><th>Level</th><th className="num">Score</th><th className="num">Rank</th><th className="num">Cost / task</th></tr>
-              </thead>
-              <tbody>
-                {filtered.map((r) => (
-                  <tr key={r.benchmarkId}>
-                    <td>
-                      <Link href={`/benchmarks/${r.benchmarkId}`}>{r.name}</Link>
-                      {r.access === "closed" && <IconLock size={11} stroke={2} className="oa-lock" aria-label="Private test set" />}
-                      {r.community && <span className="oa-badge">Community</span>}
-                    </td>
-                    <td className="oa-muted">{categoryLabel(r.category)}</td>
-                    <td className="oa-muted">{r.publisher}</td>
-                    <td>{r.effort === "default" ? "–" : r.effort}</td>
-                    <td className="num">
-                      <a href={r.sourceUrl} rel="noreferrer" className="oa-ext" title="Open publisher source">
-                        {fmtScore(r.unit, r.value)}
-                      </a>
-                    </td>
-                    <td className="num">{r.rank ? <>#{r.rank[0]} <small className="oa-muted">of {r.rank[1]}</small></> : "–"}</td>
-                    <td className="num">{r.costUsd != null ? money(r.costUsd) : "–"}</td>
-                  </tr>
-                ))}
-                {!filtered.length && <tr><td colSpan={7} className="oa-muted" style={{ padding: 20 }}>No benchmark results match.</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {tab === "efforts" && (
-        <div className="oa-card oa-mt">
-          <div className="oa-mtools">
-            <span style={{ fontWeight: 500 }}>Open Index by reasoning level</span>
-            <span className="oa-muted" style={{ marginLeft: "auto", fontSize: 12.5 }}>Each level is measured independently</span>
-          </div>
-          <div className="oa-scroll">
-            <table className="oa-table">
-              <thead>
-                <tr><th>Level</th><th className="num">Open Index</th><th className="num">Rank</th><th className="num">API cost / task</th><th className="num">Sub cost / task</th><th className="num">Output speed</th><th className="num">Index coverage</th></tr>
-              </thead>
-              <tbody>
-                {effortRows.map((e) => (
-                  <tr key={e.effort}>
-                    <td><b>{effortName(e.effort)}</b></td>
-                    <td className="num"><b>{e.score.toFixed(1)}</b></td>
-                    <td className="num">#{e.rank}</td>
-                    <td className="num">{e.costApi != null ? money(e.costApi) : "–"}</td>
-                    <td className="num">{e.costSub != null ? money(e.costSub) : "–"}</td>
-                    <td className="num">{e.speed != null ? `${rate(e.speed)} tok/s` : "–"}</td>
-                    <td className="num oa-muted">{e.measured} benchmarks</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+function Results({ rows, cat, setCat }: { rows: Awaited<ReturnType<typeof loadModel>> | null; cat: string; setCat: (c: string) => void }) {
+  const [q, setQ] = useState(""), s = useDeferredValue(q).trim().toLowerCase(), [old, setOld] = useState(false), [all, setAll] = useState(false);
+  const base = useMemo(() => (rows ?? []).filter((r) => old || s || !r.superseded), [rows, old, s]);
+  const cats = useMemo(() => { const n = new Map<string, number>(); for (const r of base) for (const c of r.categories) n.set(c, (n.get(c) ?? 0) + 1); return [...n].sort((a, b) => b[1] - a[1]); }, [base]);
+  const found = base.filter((r) => (cat === "all" || r.categories.includes(cat)) && (!s || `${r.name} ${r.publisher}`.toLowerCase().includes(s))), list = all ? found : found.slice(0, FIRST);
+  if (!rows) return <div className="oa-none tall" />;
+  return (
+    <div>
+      <div className="oa-tools">
+        <SearchBox value={q} onChange={setQ} placeholder="Search benchmarks" label="Search benchmarks" />
+        <select className="oa-select" aria-label="Category" value={cat} onChange={(e) => setCat(e.target.value)}><option value="all">All categories</option>{cats.map(([c, n]) => <option key={c} value={c}>{categoryLabel(c)} ({n})</option>)}</select>
+        <label className="oa-check"><input type="checkbox" checked={old} onChange={(e) => setOld(e.target.checked)} />Older versions and sub-boards</label>
+      </div>
+      <table className="oa-table oa-results">
+        <thead><tr><th>Benchmark</th><th className="w2">Publisher</th><th className="w1">Level</th><th className="num">Score</th><th className="num">Rank</th><th className="num w1">Cost per task</th></tr></thead>
+        <tbody>{list.map((r) => <tr key={r.benchmarkId}><td className="n"><Go href={`/benchmarks/${r.benchmarkId}`}>{r.name}</Go></td><td className="w2">{r.publisher}</td><td className="w1">{levelText(r.effort)}</td><td className="num"><a href={r.sourceUrl} rel="noreferrer" title="Open the source">{shown(r.unit, r.value)}</a></td><td className="num">{r.rank && <>#{r.rank[0]} <small>of {r.rank[1]}</small></>}</td><td className="num w1">{r.costUsd != null ? money(r.costUsd) : ""}</td></tr>)}</tbody>
+      </table>
+      {!found.length && <p className="oa-none">No benchmark matches.</p>}
+      {found.length > FIRST && <button type="button" className="oa-more" onClick={() => setAll(!all)}>{all ? `Show top ${FIRST}` : `Show all ${found.length}`}</button>}
     </div>
   );
 }

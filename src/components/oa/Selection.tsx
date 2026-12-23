@@ -1,21 +1,15 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { usePathname } from "next/navigation";
-import type { Access, CatModel, ShellCatalog, ShellMeta } from "@/lib/views";
+import type { CatModel, ShellCatalog, ShellMeta } from "@/lib/views";
 import { loadCatalog } from "@/lib/client-data";
 
-/**
- * One model selection for every chart on a page. Lives in the URL query (survives reload, shareable)
- * and starts fresh on every other route.
- */
+/** One model selection for every chart on a page, kept in the URL so it survives a reload and can be shared. */
 export const WINDOWS = [3, 6, 12] as const;
 export type Months = (typeof WINDOWS)[number];
-export type TasksFilter = "all" | "public" | "partial" | "closed";
 export interface SelState {
   months: Months;
   labsOff: string[];
   weights: "all" | "open" | "closed";
-  tasks: TasksFilter;
   effortsOff: string[];
   off: string[];
   on: string[];
@@ -26,11 +20,11 @@ export interface SelState {
   preset: string | null;
 }
 export const DEFAULTS: SelState = {
-  months: 3, labsOff: [], weights: "all", tasks: "all", effortsOff: ["none"],
+  months: 3, labsOff: [], weights: "all", effortsOff: ["none"],
   off: [], on: [], variantsOff: [], levels: "best", bars: "top", cov: 1, preset: null,
 };
 
-const KEYS = { months: "rel", labsOff: "lab", weights: "w", tasks: "t", effortsOff: "eoff", off: "x", on: "i", variantsOff: "v", levels: "lv", bars: "bars", cov: "cov", preset: "p" } as const;
+const KEYS = { months: "rel", labsOff: "lab", weights: "w", effortsOff: "eoff", off: "x", on: "i", variantsOff: "v", levels: "lv", bars: "bars", cov: "cov", preset: "p" } as const;
 const list = (v: string | null) => (v ? v.split(",").filter(Boolean) : []);
 const PICKED = "m";
 
@@ -46,7 +40,6 @@ export function readQuery(q: URLSearchParams, catalog: ShellCatalog): SelState {
   const rel = Number(q.get(KEYS.months)); if (WINDOWS.includes(rel as Months)) s.months = rel as Months;
   if (q.has(KEYS.labsOff)) s.labsOff = list(q.get(KEYS.labsOff));
   const w = q.get(KEYS.weights); if (w === "open" || w === "closed") s.weights = w;
-  const t = q.get(KEYS.tasks); if (t === "public" || t === "partial" || t === "closed") s.tasks = t;
   if (q.has(KEYS.effortsOff)) s.effortsOff = list(q.get(KEYS.effortsOff));
   s.off = list(q.get(KEYS.off)); s.on = list(q.get(KEYS.on)); s.variantsOff = list(q.get(KEYS.variantsOff));
   s.preset = q.get(KEYS.preset);
@@ -69,7 +62,6 @@ export function writeQuery(s: SelState, q: URLSearchParams, catalog: ShellCatalo
   if (s.months !== DEFAULTS.months) q.set(KEYS.months, String(s.months));
   if (s.labsOff.length) q.set(KEYS.labsOff, s.labsOff.join(","));
   if (s.weights !== "all") q.set(KEYS.weights, s.weights);
-  if (s.tasks !== "all") q.set(KEYS.tasks, s.tasks);
   if (s.effortsOff.join(",") !== DEFAULTS.effortsOff.join(",")) q.set(KEYS.effortsOff, s.effortsOff.join(","));
   q.delete(PICKED);
   const cutoff = cutoffOf(catalog.asOf, s.months), off = new Set(s.off), on = new Set(s.on);
@@ -99,7 +91,6 @@ export interface Selection extends SelState {
   visible: (modelId: string) => boolean;
   effortOn: (modelId: string, effort: string) => boolean;
   rows: <T extends SelRow>(rows: T[], better?: (a: T, b: T) => boolean) => T[];
-  benchOk: (access?: Access) => boolean;
   shown: CatModel[];
   shownCount: number;
   totalCount: number;
@@ -115,41 +106,27 @@ export function SelectionProvider({ meta, children }: { meta: ShellMeta; childre
   const [catalog, setCatalog] = useState<ShellCatalog>(() => ({ ...meta, labs: [], models: [] }));
   const [catalogLoaded, setCatalogLoaded] = useState(false);
   const [state, setState] = useState<SelState>(DEFAULTS);
-  const pathname = usePathname();
-  const page = useRef<string | null>(null);
-  const [ready, setReady] = useState(false);
 
-  // Load the shared model picker catalog once per browser session (~7 KB gzipped) instead of repeating 34 KB in every page's HTML.
   useEffect(() => {
-    let alive = true;
+    let live = true;
     loadCatalog().then((cat) => {
-      if (!alive) return;
-      setCatalog(cat);
-      setCatalogLoaded(true);
-      if (page.current === pathname && window.location.search) {
-        setState(readQuery(new URLSearchParams(window.location.search), cat));
-      }
-    }).catch(() => {});
-    return () => { alive = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- fetch once on mount
+      if (!live) return;
+      setCatalog(cat); setCatalogLoaded(true);
+      if (window.location.search) setState(readQuery(new URLSearchParams(window.location.search), cat));
+    }, () => {});
+    return () => { live = false; };
   }, []);
-
-  useEffect(() => {
-    if (page.current === pathname) return;
-    const firstPage = page.current == null;
-    page.current = pathname;
-    setState(firstPage && catalogLoaded ? readQuery(new URLSearchParams(window.location.search), catalog) : DEFAULTS);
-    setReady(true);
-  }, [pathname, catalog, catalogLoaded]);
   const set = useCallback((patch: Partial<SelState>) => setState((s) => ({ ...s, ...patch })), []);
   const reset = useCallback(() => setState(DEFAULTS), []);
+  const written = useRef<SelState>(DEFAULTS);
   useEffect(() => {
-    if (!ready || !catalogLoaded) return;
+    if (!catalogLoaded || written.current === state) return;
+    written.current = state;
     const url = new URL(window.location.href);
     writeQuery(state, url.searchParams, catalog);
     const next = url.pathname + (url.searchParams.size ? `?${url.searchParams}` : "") + url.hash;
     if (next !== window.location.pathname + window.location.search + window.location.hash) window.history.replaceState(window.history.state, "", next);
-  }, [state, ready, catalog, catalogLoaded]);
+  }, [state, catalog, catalogLoaded]);
 
   const value = useMemo<Selection>(() => {
     const s = state;
@@ -175,7 +152,6 @@ export function SelectionProvider({ meta, children }: { meta: ShellMeta; childre
       for (const r of keep) { const cur = best.get(r.modelId); if (!cur || better(r, cur)) best.set(r.modelId, r); }
       return keep.filter((r) => best.get(r.modelId) === r);
     };
-    const benchOk = (access?: Access) => s.tasks === "all" || access === s.tasks;
     const setModels = (group: CatModel[], turnOn: boolean) => {
       const ids = new Set(group.map((m) => m.id));
       const own = (k: string) => ids.has(k.slice(0, k.lastIndexOf(":")));
@@ -194,7 +170,7 @@ export function SelectionProvider({ meta, children }: { meta: ShellMeta; childre
     };
     const toggleEffort = (e: string) => set({ effortsOff: effortsOff.has(e) ? s.effortsOff.filter((x) => x !== e) : [...s.effortsOff, e] });
     const isDefault = JSON.stringify(s) === JSON.stringify(DEFAULTS);
-    return { ...s, catalog, cutoff, set, reset, isDefault, byId, passes, ticked, visible, effortOn, rows, benchOk, shown, shownCount, totalCount, catalogLoaded, setModels, toggleVariant, toggleEffort };
+    return { ...s, catalog, cutoff, set, reset, isDefault, byId, passes, ticked, visible, effortOn, rows, shown, shownCount, totalCount, catalogLoaded, setModels, toggleVariant, toggleEffort };
   }, [state, catalog, catalogLoaded, meta, set, reset]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

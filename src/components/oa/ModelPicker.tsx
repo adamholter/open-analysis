@@ -2,22 +2,20 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { IconCheck, IconChevronDown, IconRotate, IconSelector, IconX } from "@tabler/icons-react";
 import { LabLogo } from "./LabLogo";
-import { useLabColor } from "./palette";
+import { labColor } from "@/lib/lab-colors";
+import { Seg, levelName } from "./chart";
 import { reasoningEffortChips } from "@/lib/filters";
 import type { CatModel } from "@/lib/views";
 import { useLightDismiss } from "@/lib/useLightDismiss";
 import { PRESETS, SAVED_KEY, WINDOWS, tickOnly, useSelection, type SelState } from "./Selection";
 import { SearchBox } from "./SearchBox";
 
-export const EFFORT_NAME: Record<string, string> = { none: "No reasoning", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Xhigh", max: "Max", default: "Default" };
-export const effortName = (e: string) => EFFORT_NAME[e] ?? e;
 type Check = "on" | "off" | "mixed";
 
 function Box({ state, color }: { state: Check; color?: string }) {
   return <i className="oa-cb" data-state={state} aria-hidden="true" style={color ? { "--c": color } as React.CSSProperties : undefined}>{state === "on" && <IconCheck size={11} stroke={3} />}</i>;
 }
 
-/** Clean labelled filter row: no decorative icon clutter. */
 function FilterRow({ label, value, help, active, open, onToggle, onClear, children }: {
   label: string; value: string; help: string; active: boolean; open: boolean; onToggle: () => void; onClear: () => void; children: ReactNode;
 }) {
@@ -33,20 +31,15 @@ function FilterRow({ label, value, help, active, open, onToggle, onClear, childr
           ? <button type="button" className="oa-px" onClick={onClear} title={`Reset ${label.toLowerCase()}`} aria-label={`Reset ${label.toLowerCase()}`}><IconX size={12} stroke={2} /></button>
           : <span className="oa-px" />}
       </div>
-      {open && <div className="oa-pdrop">{children}<p>{help}</p></div>}
+      {open && <div className="oa-pdrop">{children}</div>}
     </>
   );
-}
-
-function Seg<T extends string | number>({ value, options, onChange, label }: { value: T; options: [T, string, string?][]; onChange: (v: T) => void; label: string }) {
-  return <div className="oa-seg" role="group" aria-label={label}>{options.map(([v, name, title]) => <button key={String(v)} type="button" aria-pressed={value === v} title={title} onClick={() => onChange(v)}>{name}</button>)}</div>;
 }
 
 function PickerPanel({ onClose, within, maxHeight, align, above }: {
   onClose: () => void; within: React.RefObject<HTMLElement | null>; maxHeight: number; align: "left" | "right"; above: boolean;
 }) {
   const sel = useSelection();
-  const labColor = useLabColor();
   const [query, setQuery] = useState("");
   const deferredQuery = useDeferredValue(query);
   const [open, setOpen] = useState<string | null>(null);
@@ -60,7 +53,6 @@ function PickerPanel({ onClose, within, maxHeight, align, above }: {
   }, [onClose]);
 
   const { catalog } = sel;
-  const color = useMemo(() => new Map(catalog.labs.map((l) => [l.id, labColor(l.id)])), [catalog.labs, labColor]);
   const labName = useMemo(() => new Map(catalog.labs.map((l) => [l.id, l.name])), [catalog.labs]);
   const labs = useMemo(() => catalog.labs.filter((l) => catalog.models.some((m) => m.labId === l.id)), [catalog]);
   const efforts = useMemo(() => reasoningEffortChips([...new Set(catalog.models.flatMap((m) => m.efforts))]), [catalog.models]);
@@ -99,7 +91,6 @@ function PickerPanel({ onClose, within, maxHeight, align, above }: {
       <div className="oa-ppad"><SearchBox value={query} onChange={setQuery} placeholder="Search models or labs" label="Search models" autoFocus /></div>
       <div className="oa-pscroll">
         <section className="oa-pblk">
-          <h4>Filters <small>applied to every chart on this page</small></h4>
           <FilterRow label="Lab" value={sel.labsOff.length ? `${labsOn} of ${labs.length} labs` : "All labs"} help="Include models from the selected labs." active={!!sel.labsOff.length} open={open === "lab"} onToggle={() => toggle("lab")} onClear={() => patch({ labsOff: [] })}>
             <div className="oa-pchips">
               {labs.map((l) => {
@@ -116,13 +107,14 @@ function PickerPanel({ onClose, within, maxHeight, align, above }: {
             <Seg label="Release window" value={sel.months} options={WINDOWS.map((n) => [n, n === 12 ? "1 year" : `${n} months`])} onChange={(n) => patch({ months: n })} />
           </FilterRow>
           <FilterRow label="Reasoning" value={effOn === efforts.length ? "All levels" : `${effOn} of ${efforts.length} levels`} help="Allowed reasoning levels. Each model displays its best allowed level." active={sel.effortsOff.join(",") !== "none"} open={open === "eff"} onToggle={() => toggle("eff")} onClear={() => patch({ effortsOff: ["none"] })}>
-            <div className="oa-pchips">{efforts.map((e) => <button key={e} type="button" aria-pressed={!sel.effortsOff.includes(e)} onClick={() => sel.toggleEffort(e)}>{e === "none" ? "None" : effortName(e)}</button>)}</div>
+            <div className="oa-pchips">{efforts.map((e) => <button key={e} type="button" aria-pressed={!sel.effortsOff.includes(e)} onClick={() => sel.toggleEffort(e)}>{e === "none" ? "None" : levelName(e)}</button>)}</div>
           </FilterRow>
+          <div className="oa-prow2">
+            <span className="oa-pl">Show</span>
+            <Seg label="Levels shown" value={sel.levels} options={[["best", "Best level"], ["all", "Every level"]]} onChange={(v) => patch({ levels: v })} />
+          </div>
           <FilterRow label="Weights" value={{ all: "All", open: "Open only", closed: "Closed only" }[sel.weights]} help="Open weights can be downloaded and self-hosted." active={sel.weights !== "all"} open={open === "wts"} onToggle={() => toggle("wts")} onClear={() => patch({ weights: "all" })}>
             <Seg label="Weights" value={sel.weights} options={[["all", "All"], ["open", "Open"], ["closed", "Closed"]]} onChange={(w) => patch({ weights: w })} />
-          </FilterRow>
-          <FilterRow label="Test set" value={{ all: "All", public: "Public only", partial: "Partial only", closed: "Private only" }[sel.tasks]} help="Filter benchmarks by whether their scored tasks are published (verified from each publisher)." active={sel.tasks !== "all"} open={open === "tasks"} onToggle={() => toggle("tasks")} onClear={() => patch({ tasks: "all" })}>
-            <Seg label="Test set" value={sel.tasks} options={[["all", "All"], ["public", "Public"], ["partial", "Partial"], ["closed", "Private"]]} onChange={(t) => patch({ tasks: t })} />
           </FilterRow>
           <FilterRow label="Coverage" value={sel.cov > 1 ? `${sel.cov}+ of ${catalog.indexSize}` : "Any"} help={`Hide models measured on fewer than this many of the ${catalog.indexSize} Open Index benchmarks.`} active={sel.cov > 1} open={open === "cov"} onToggle={() => toggle("cov")} onClear={() => patch({ cov: 1 })}>
             <Seg label="Minimum coverage" value={sel.cov} options={[1, Math.ceil(catalog.indexSize / 2), catalog.indexSize - 2, catalog.indexSize - 1, catalog.indexSize].filter((n, i, a) => a.indexOf(n) === i).map((n) => [n, n === 1 ? "Any" : `${n}+`])} onChange={(n) => patch({ cov: n })} />
@@ -130,25 +122,12 @@ function PickerPanel({ onClose, within, maxHeight, align, above }: {
         </section>
 
         <section className="oa-pblk">
-          <h4>Quick select</h4>
           <div className="oa-qline" role="group" aria-label="Quick select">
             <button type="button" aria-pressed={allModels} title={`All ${catalog.models.length} models`} onClick={() => sel.set(tickOnly(sel, catalog.models, null))}>All</button>
             {PRESETS.map((p) => <button key={p.id} type="button" aria-pressed={sel.preset === p.id} title={p.description} onClick={() => applyPreset(p.id)}>{p.name}</button>)}
             <button type="button" className="oa-qsave" onClick={save} title="Save selected models in this browser">Save</button>
           </div>
           {savedNote && <p className="oa-pnote">Nothing saved yet. Select models first, then click Save.</p>}
-        </section>
-
-        <section className="oa-pblk">
-          <h4>Display</h4>
-          <div className="oa-prow2">
-            <span className="oa-pl">Levels</span>
-            <Seg label="Reasoning levels" value={sel.levels} options={[["best", "Best per model"], ["all", "All levels"]]} onChange={(v) => patch({ levels: v })} />
-          </div>
-          <div className="oa-prow2">
-            <span className="oa-pl">Bars</span>
-            <Seg label="Bars" value={sel.bars} options={[["top", "Top 12"], ["all", `All ${sel.shown.length}`]]} onChange={(v) => patch({ bars: v })} />
-          </div>
         </section>
 
         <section className="oa-pblk">
@@ -159,7 +138,7 @@ function PickerPanel({ onClose, within, maxHeight, align, above }: {
               return (
                 <div key={m.id} className="oa-pgroup">
                   <button type="button" role="checkbox" aria-checked={st === "mixed" ? "mixed" : st === "on"} className="oa-pmodel" data-state={st} onClick={() => sel.setModels([m], st !== "on")}>
-                    <Box state={st} color={color.get(m.labId)} />
+                    <Box state={st} color={labColor(m.labId)} />
                     <LabLogo lab={m.labId} name={labName.get(m.labId)} size={15} />
                     <span>{m.name}</span>
                     <small>{labName.get(m.labId) ?? m.labId}{recent(m) ? "" : " · older"}</small>
@@ -168,8 +147,8 @@ function PickerPanel({ onClose, within, maxHeight, align, above }: {
                     const on = sel.ticked(m) && sel.effortOn(m.id, e);
                     return (
                       <button key={e} type="button" role="checkbox" aria-checked={on} className="oa-pmodel" data-level="1" data-state={on ? "on" : "off"} onClick={() => sel.toggleVariant(m.id, e)}>
-                        <Box state={on ? "on" : "off"} color={color.get(m.labId)} />
-                        <span>{effortName(e)}</span>
+                        <Box state={on ? "on" : "off"} color={labColor(m.labId)} />
+                        <span>{levelName(e)}</span>
                       </button>
                     );
                   })}
@@ -189,7 +168,7 @@ function PickerPanel({ onClose, within, maxHeight, align, above }: {
   );
 }
 
-export function ModelsButton({ align = "right" }: { align?: "left" | "right" }) {
+export function ModelsButton({ align = "right", onOpen }: { align?: "left" | "right"; onOpen?: () => void }) {
   const sel = useSelection();
   const [open, setOpen] = useState(false);
   const [place, setPlace] = useState({ maxHeight: 560, above: false });
@@ -201,12 +180,13 @@ export function ModelsButton({ align = "right" }: { align?: "left" | "right" }) 
     const below = window.innerHeight - r.bottom - 18, over = r.top - header - 18;
     const above = below < 420 && over > below;
     setPlace({ maxHeight: Math.max(280, Math.min(640, above ? over : below)), above });
+    onOpen?.();
     setOpen(true);
   };
   return (
     <div ref={root} className="oa-pwrap">
-      <button ref={btn} type="button" className="oa-pbtn" aria-expanded={open} aria-haspopup="dialog" onClick={toggle} title="Choose models shown across every chart on this page">
-        <span>Models · <b>{sel.shownCount}</b> of {sel.totalCount}</span>
+      <button ref={btn} type="button" className="oa-pbtn" aria-expanded={open} aria-haspopup="dialog" onClick={toggle} title="Choose the models in every chart">
+        <span>Models <b>{sel.shownCount}</b></span>
         <IconSelector size={14} stroke={1.7} aria-hidden="true" />
       </button>
       {open && <PickerPanel onClose={close} within={root} maxHeight={place.maxHeight} above={place.above} align={align} />}

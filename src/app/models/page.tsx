@@ -5,16 +5,11 @@ import { modelsDirectory } from "@/lib/bars";
 export const metadata: Metadata = { title: "Models" };
 
 export default function Models() {
-  const data = modelsDirectory();
+  const { rows, labs, asOf } = modelsDirectory();
   return (
-    <div className="oa-body no-side">
-      <main className="oa-main">
-        <section className="oa-bhead">
-          <h1>Models</h1>
-          <p>{data.rows.length} models across {data.labs.length} labs. Filter by lab or open weights, sort by any metric, or check models to compare side by side.</p>
-        </section>
-        <ModelsTable {...data} />
-      </main>
-    </div>
+    <main className="oa-main">
+      <header className="oa-top"><h1>Models</h1></header>
+      <ModelsTable first={rows.filter((r) => r.score != null)} labs={labs} total={rows.length} asOf={asOf} />
+    </main>
   );
 }

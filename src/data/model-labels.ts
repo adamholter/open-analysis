@@ -33,6 +33,8 @@ export const LABELED_MODELS: LabeledModel[] = [
   { id: "k2-think", name: "K2-Think", lab: "mbzuai", reasoning: true, releaseDate: "2025-09-11", labels: ["K2-Think"] },
   { id: "internvl-3.5-241b", name: "InternVL3.5 241B", lab: "opengvlab", reasoning: true, releaseDate: "2025-08-26", labels: ["InternVL3.5-241B"] },
   { id: "minicpm-sala", name: "MiniCPM-SALA", lab: "openbmb", reasoning: true, releaseDate: "2026-02-11", labels: ["MiniCPM-SALA"] },
+  // Subquadratic's long-context model (4M tokens), on OpenCode Go free since 2026-12-02. GameFeel lists it as "SubQ Savant": the only Savant there is.
+  { id: "subq-savant-1.4", name: "SubQ Savant 1.4", lab: "subquadratic", reasoning: true, releaseDate: "2026-12-02", labels: ["SubQ Savant 1.4", "subq-savant-1.4", "subquadratic/subq-savant-1.4", "SubQ Savant"] },
   { id: "dots3-note", name: "Dots3-Note Preview", lab: "dots-studio", reasoning: true, releaseDate: "2026-08-14", labels: ["Dots3-Note Preview", "Dots3-Note Preview (Max)"] },
   // Other spellings of models already in the catalog.
   { id: "aa-apodex-1-1", name: "Apodex 1.1", lab: "apodex", reasoning: true, labels: ["Apodex 1.1"] },
@@ -80,6 +82,7 @@ export const LABELED_MODELS: LabeledModel[] = [
   { id: "aa-molmo2-8b", name: "Molmo2-8B", lab: "ai2", reasoning: true, labels: ["Molmo 2 8B", "Molmo2 8B"] },
   { id: "aa-motif-3", name: "Motif 3", lab: "motif-technologies", reasoning: true, labels: ["Motif 3"] },
   { id: "aa-muse-glimmer", name: "Muse Glimmer", lab: "meta", reasoning: true, labels: ["Muse Glimmer", "Muse Glimmer 30B", "muse-glimmer-30b"] },
+  { id: "aa-muse-glimmer-1-5", name: "Muse Glimmer 1.5", lab: "meta", reasoning: true, labels: ["Muse Glimmer 1.5", "Muse Glimmer 1.5 30B", "muse-glimmer-1.5", "muse-glimmer-1.5-30b"] },
   { id: "aa-muse-spark-open", name: "Muse Spark Open", lab: "meta", reasoning: true, labels: ["Muse Spark Open (High)", "Muse Spark Open (Low)", "Muse Spark Open (Max)", "Muse Spark Open (Medium)", "Muse Spark Open (XHigh)", "Muse Spark Open (max)", "Muse Spark Open (xhigh)"] },
   { id: "aa-nanbeige4-1-3b", name: "Nanbeige4.1-3B", lab: "nanbeige", reasoning: true, labels: ["Nanbeige/Nanbeige4.1-3B"] },
   { id: "aa-nanbeige4-3-33b", name: "Nanbeige4.3-33B", lab: "nanbeige", reasoning: true, labels: ["Nanbeige4.3-33B"] },

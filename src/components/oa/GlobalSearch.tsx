@@ -2,27 +2,22 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { IconArrowRight, IconLock, IconSearch, IconX } from "@tabler/icons-react";
+import { CategoryIcon } from "./CategoryIcon";
 import { LabLogo } from "./LabLogo";
 import { categoryLabel } from "@/lib/categories";
 import { loadSearchIndex } from "@/lib/client-data";
 import { useLightDismiss } from "@/lib/useLightDismiss";
 import type { SearchIndex } from "@/lib/views";
-import { useSelection } from "./Selection";
 import { SearchBox } from "./SearchBox";
 
 type Item =
   | { kind: "model"; id: string; name: string; labId: string; sub: string }
-  | { kind: "bench"; id: string; name: string; sub: string; community?: boolean; closed?: boolean };
+  | { kind: "bench"; id: string; name: string; sub: string; cat: string; closed?: boolean };
 
 const MAX = 6;
 
-/**
- * Header search for all 746 models and 563 benchmarks.
- * Uses the slim shell catalog instantly and loads /data/search.json once on first open/focus.
- * Works on both desktop (inline field with / shortcut) and mobile (search icon opening a clean modal).
- */
+/** Header search over every model and benchmark: a field on a wide screen, a dialog on a phone. The index loads when it is first opened. */
 export function GlobalSearch() {
-  const { catalog } = useSelection();
   const router = useRouter();
   const [q, setQ] = useState("");
   const deferredQ = useDeferredValue(q);
@@ -58,11 +53,9 @@ export function GlobalSearch() {
     return () => document.removeEventListener("keydown", key);
   }, [ensureIndex, mobileOpen]);
 
-  const shellLabs = useMemo(() => new Map(catalog.labs.map((l) => [l.id, l.name])), [catalog.labs]);
-
   const { models, benches, nModels, nBenches } = useMemo(() => {
     const s = deferredQ.trim().toLowerCase();
-    if (!s) return { models: [] as Item[], benches: [] as Item[], nModels: 0, nBenches: 0 };
+    if (!s || !index) return { models: [] as Item[], benches: [] as Item[], nModels: 0, nBenches: 0 };
     const hit = (...xs: (string | undefined)[]) => xs.some((x) => x?.toLowerCase().includes(s));
     const exactFirst = (name: string, id: string) => {
       const nl = name.toLowerCase();
@@ -71,34 +64,23 @@ export function GlobalSearch() {
       return 2;
     };
 
-    if (index) {
-      const ms = index.models
-        .filter(([id, name, lab]) => hit(name, index.labs[lab], id))
-        .sort((a, b) => exactFirst(a[1], a[0]) - exactFirst(b[1], b[0]))
-        .map(([id, name, lab, sc]): Item => ({
-          kind: "model", id, name, labId: lab,
-          sub: `${index.labs[lab] ?? lab} · ${sc >= 0 ? `Open Index ${sc.toFixed(1)}` : `${-sc} benchmarks`}`,
-        }));
-      const bs = index.benchmarks
-        .filter(([id, name, cat, pub]) => hit(name, pub, categoryLabel(cat), id))
-        .sort((a, b) => exactFirst(a[1], a[0]) - exactFirst(b[1], b[0]) || (a[5] & 8) - (b[5] & 8) || b[4] - a[4])
-        .map(([id, name, cat, pub, cnt, flags]): Item => ({
-          kind: "bench", id, name,
-          sub: `${categoryLabel(cat)} · ${pub} · ${cnt} models`,
-          community: Boolean(flags & 1), closed: Boolean(flags & 2),
-        }));
-      return { models: ms.slice(0, MAX), benches: bs.slice(0, MAX), nModels: ms.length, nBenches: bs.length };
-    }
-
-    const ms: Item[] = catalog.models
-      .filter((m) => hit(m.name, shellLabs.get(m.labId), m.id))
-      .sort((a, b) => exactFirst(a.name, a.id) - exactFirst(b.name, b.id))
-      .map((m) => ({
-        kind: "model", id: m.id, name: m.name, labId: m.labId,
-        sub: `${shellLabs.get(m.labId) ?? m.labId} · ${m.score != null ? `Open Index ${m.score.toFixed(1)}` : `${m.results} benchmarks`}`,
+    const ms = index.models
+      .filter(([id, name, lab]) => hit(name, index.labs[lab], id))
+      .sort((a, b) => exactFirst(a[1], a[0]) - exactFirst(b[1], b[0]))
+      .map(([id, name, lab, sc]): Item => ({
+        kind: "model", id, name, labId: lab,
+        sub: `${index.labs[lab] ?? lab}, ${sc >= 0 ? `Open Index ${sc.toFixed(1)}` : `${-sc} benchmarks`}`,
       }));
-    return { models: ms.slice(0, MAX), benches: [] as Item[], nModels: ms.length, nBenches: 0 };
-  }, [deferredQ, index, catalog.models, shellLabs]);
+    const bs = index.benchmarks
+      .filter(([id, name, cat, pub]) => hit(name, pub, categoryLabel(cat), id))
+      .sort((a, b) => exactFirst(a[1], a[0]) - exactFirst(b[1], b[0]) || (a[5] & 8) - (b[5] & 8) || b[4] - a[4])
+      .map(([id, name, cat, pub, cnt, flags]): Item => ({
+        kind: "bench", id, name, cat,
+        sub: `${pub}, ${cnt} models`,
+        closed: Boolean(flags & 2),
+      }));
+    return { models: ms.slice(0, MAX), benches: bs.slice(0, MAX), nModels: ms.length, nBenches: bs.length };
+  }, [deferredQ, index]);
 
   const items = [...models, ...benches];
   const go = (it: Item) => {
@@ -129,12 +111,11 @@ export function GlobalSearch() {
           {!!benches.length && <div className="oa-gsh">Benchmarks <small>{nBenches}</small></div>}
           {benches.map((it, i) => (
             <button key={`b:${it.id}`} type="button" className="oa-gsi" data-on={models.length + i === at || undefined} onMouseEnter={() => setAt(models.length + i)} onClick={() => go(it)}>
-              <i className="oa-gdot sq" />
+              <span className="oa-gicon"><CategoryIcon id={it.kind === "bench" ? it.cat : "other"} size={17} /></span>
               <span className="oa-gs-text">
                 <b>
                   {it.name}
                   {it.kind === "bench" && it.closed && <IconLock size={11} stroke={2} className="oa-lock" aria-label="Private test set" />}
-                  {it.kind === "bench" && it.community && <span className="oa-badge">Community</span>}
                 </b>
                 <small>{it.sub}</small>
               </span>
@@ -143,7 +124,7 @@ export function GlobalSearch() {
           ))}
         </>
       ) : (
-        <p className="oa-gnone">No model or benchmark matches &quot;{q.trim()}&quot;.</p>
+        <p className="oa-gnone">{index ? "Nothing matches." : "Loading…"}</p>
       )}
     </>
   );
@@ -156,14 +137,13 @@ export function GlobalSearch() {
           onChange={(v) => { setQ(v); setAt(0); setOpen(true); ensureIndex(); }}
           onFocus={() => { setOpen(true); ensureIndex(); }}
           onKeyDown={onKey}
-          placeholder="Search models and benchmarks"
+          placeholder="Search"
           label="Search models and benchmarks"
           kbd="/"
         />
         {open && q.trim() && (
           <div className="oa-gpop" role="listbox" aria-label="Search results">
             {results}
-            <div className="oa-gkeys"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div>
           </div>
         )}
       </div>
@@ -185,14 +165,14 @@ export function GlobalSearch() {
                 ref={mobInput} value={q}
                 onChange={(v) => { setQ(v); setAt(0); ensureIndex(); }}
                 onKeyDown={onKey}
-                placeholder="Search models and benchmarks"
+                placeholder="Search"
                 label="Search models and benchmarks"
                 autoFocus
               />
               <button type="button" className="oa-ibtn" aria-label="Close search" onClick={() => setMobileOpen(false)}><IconX size={17} stroke={1.8} /></button>
             </div>
             <div className="oa-modal-body">
-              {q.trim() ? results : <p className="oa-gnone">Type a model, lab, or benchmark name.</p>}
+              {q.trim() && results}
             </div>
           </div>
         </div>

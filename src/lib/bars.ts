@@ -1,148 +1,109 @@
 /** Server-side: ranked rows, home payload, models directory, model detail, and benchmark bars as plain JSON. */
 import type { RankedVariant } from "@/engine";
-import type { Bar } from "@/components/oa/Bars";
+import type { Bar } from "@/components/oa/chart";
 import type { MetricPoint } from "@/lib/metrics";
-import { accessOf, isSuperseded, modelFacts, modelResults, OPEN_INDEX, publisherOf, snapshot, snapshotIndex } from "@/lib/data";
-import { benchmarkCharts, capabilityIndexes, metricViews, openIndexSubView, openIndexView, scoreTable, shellCatalog, type BenchmarkChart, type BenchmarkCharts, type IndexView, type ScoreBench } from "@/lib/views";
-import { categoriesOf, categoryDescription, categoryLabel } from "@/lib/categories";
-import { reasoningEffortChips } from "@/lib/filters";
+import { accessOf, isSuperseded, modelFacts, modelResults, publisherOf, snapshot, snapshotIndex } from "@/lib/data";
+import { benchmarkCharts, capabilityIndexes, metricViews, openIndexSubView, openIndexView, qualityScores, scoreTable, shellCatalog, type BenchmarkChart, type BenchmarkCharts, type IndexView } from "@/lib/views";
+import { decodeChart } from "@/lib/decode";
+import { categoriesOf, categoryOrder } from "@/lib/categories";
 
-const usd = (v: number) => (v === 0 ? "free" : `$${v < 0.01 ? v.toPrecision(2) : v.toFixed(v < 0.1 ? 3 : 2)}`);
 const base = (r: RankedVariant) => ({
   key: r.variant.id, modelId: r.model.id, name: r.model.name, labId: r.model.labId, effort: r.variant.effort,
   ...(r.model.releaseDate ? { releaseDate: r.model.releaseDate } : {}),
 });
 
-/** Index rows as bars; the tooltip says how many index benchmarks back the score. */
+/** Index rows as bars; one measured on only part of the index says so. */
 export function indexBars(view: IndexView): Bar[] {
   const n = view.benchmarks.length;
   return view.all.map((r) => {
     const m = Math.round(r.measuredShare * n);
     return {
       ...base(r), value: +r.score.toFixed(2),
-      note: m < n ? `${m}/${n}` : undefined,
-      tip: [`Results on ${m} of ${n} index benchmarks`, ...(r.costUsd != null ? [`Cost per task ${usd(r.costUsd)}`] : [])],
+      ...(m < n ? { note: `${m}/${n}`, tip: `Measured on ${m} of ${n} benchmarks` } : {}),
     };
   });
 }
 
-const metricBar = (p: MetricPoint, tip?: string[]): Bar => ({ ...base(p.r), value: +(p.raw ?? p.x).toPrecision(5), pick: p.r.score, ...(tip ? { tip } : {}) });
+const metricBar = (p: MetricPoint): Bar => ({ ...base(p.r), value: +(p.raw ?? p.x).toPrecision(4), pick: +p.r.score.toFixed(2) });
 
 export interface CapabilityData {
   id: string;
   name: string;
-  description: string;
   bars: Bar[];
-  benchmarks: { id: string; name: string; share: number; publisher: string; description: string; access?: "public" | "partial" | "closed" }[];
+  benchmarks: { id: string; name: string }[];
 }
 
-export interface CapabilityTabMeta { id: string; name: string; description: string; count: number }
+export const allCapabilities = (): CapabilityData[] => capabilityIndexes().map((v) => ({
+  id: v.id, name: v.name.replace(/ Index$/, ""), bars: indexBars(v), benchmarks: v.benchmarks.map((b) => ({ id: b.id, name: b.name })),
+}));
 
-export function allCapabilities(): CapabilityData[] {
-  const { benchmarksById } = snapshotIndex();
-  return capabilityIndexes().map((v) => {
-    const cat = v.id.replace(/^cap-/, "");
-    return {
-      id: v.id, name: v.name.replace(/ Index$/, ""), description: categoryDescription(cat), bars: indexBars(v),
-      benchmarks: v.benchmarks.map((b) => {
-        const x = benchmarksById.get(b.id)!;
-        const access = accessOf(x);
-        return { id: b.id, name: b.name, share: b.share, publisher: publisherOf(x), description: x.description, ...(access ? { access } : {}) };
-      }),
-    };
-  });
+/** The benchmarks "Your index" starts with. */
+export const STARTER_PICKS = ["aa-frontiercode-2-0", "aa-terminalbench-v4-1", "simplebench"];
+/** Benchmark cards on the home page, and the bars each one shows. */
+export const HOME_CARDS = 9, CARD_BARS = 5;
+
+/** The home page's charts with every model and level of the last year; written to /data/home.json for when the selection changes. */
+export function homeCharts() {
+  const index = openIndexView(), sub = openIndexSubView(), metrics = metricViews();
+  const panel = (id: string) => (metrics.panels.find((p) => p.id === id)?.points ?? []).map(metricBar);
+  const cost = (view: IndexView | null): Bar[] => (view?.all ?? [])
+    .filter((r) => r.costUsd != null && r.costUsd > 0)
+    .map((r) => ({ ...base(r), value: +r.costUsd!.toPrecision(4), pick: +r.score.toFixed(2) }));
+  return { index: indexBars(index), cost: cost(index), costSub: cost(sub), time: panel("tpt"), speed: metrics.speed.map(metricBar), latency: panel("latency") };
 }
+export type HomeCharts = ReturnType<typeof homeCharts>;
 
-export const STARTER_PICKS = ["aa-terminalbench-v4-1", "arc-agi-2", "simplebench"];
-
-/** Slim benchmark subset for Home SSR: initial 12 primary cards + all community cards. Full list loads from /data/benchmarks.json. */
-function slimHomeBenchmarks(all: BenchmarkCharts, initial = 12): {
-  initial: BenchmarkCharts;
-  totalPrimary: number;
-  categoryCounts: [string, number][];
-} {
-  const primary = all.charts.filter((c) => !c.community);
-  const community = all.charts.filter((c) => c.community);
-  const counts = new Map<string, number>();
-  for (const c of primary) for (const cat of c.categories) counts.set(cat, (counts.get(cat) ?? 0) + 1);
-  const kept: BenchmarkChart[] = [...primary.slice(0, initial), ...community];
-  const usedSlots = new Set<number>();
-  for (const c of kept) for (const p of c.points) usedSlots.add(p[0]);
-  const remap = new Map<number, number>();
-  const models: BenchmarkCharts["models"] = [];
-  for (const oldIdx of usedSlots) {
-    remap.set(oldIdx, models.length);
-    models.push(all.models[oldIdx]);
+/** What the default selection shows: models of the last three months at their best level, "no reasoning" aside. */
+export function defaultRows(rows: Bar[], asOf: string, higher = true): Bar[] {
+  const d = new Date(asOf); d.setUTCMonth(d.getUTCMonth() - 3);
+  const after = d.toISOString().slice(0, 10), best = new Map<string, Bar>();
+  const better = (a: Bar, b: Bar) => (a.pick != null && b.pick != null ? a.pick > b.pick : higher ? a.value > b.value : a.value < b.value);
+  for (const r of rows) {
+    if (r.effort === "none" || (r.releaseDate && r.releaseDate < after)) continue;
+    const cur = best.get(r.modelId);
+    if (!cur || better(r, cur)) best.set(r.modelId, r);
   }
-  const charts = kept.map((c) => ({ ...c, points: c.points.map(([i, e, v]) => [remap.get(i)!, e, v] as [number, string, number]) }));
-  return {
-    initial: { models, charts },
-    totalPrimary: primary.length,
-    categoryCounts: [...counts.entries()].sort((a, b) => b[1] - a[1]),
-  };
+  return rows.filter((r) => best.get(r.modelId) === r);
 }
 
-/** Everything the home page needs for instant SSR (<250 KB uncompressed, ~40 KB gzipped vs 2.3 MB previously). */
-export function homeData() {
-  const snap = snapshot();
-  const index = openIndexView();
-  const subIndex = openIndexSubView();
-  const metrics = metricViews();
-  const tpt = metrics.panels.find((p) => p.id === "tpt");
-  const latency = metrics.panels.find((p) => p.id === "latency");
-  const capsAll = allCapabilities();
-  const capTabs: CapabilityTabMeta[] = capsAll.map((c) => ({ id: c.id, name: c.name, description: c.description, count: c.benchmarks.length }));
-  const costBars = (view: IndexView | null): Bar[] => {
-    if (!view) return [];
-    return view.all
-      .filter((r) => r.costUsd != null && r.costUsd > 0)
-      .map((r) => ({ ...base(r), value: +r.costUsd!.toPrecision(4), pick: +r.score.toFixed(2), tip: [`Open Index ${r.score.toFixed(1)}`] }));
-  };
-  const allBenches = benchmarkCharts();
-  const { initial, totalPrimary, categoryCounts } = slimHomeBenchmarks(allBenches, 12);
-  const starterSet = new Set(STARTER_PICKS);
-  const starterScores: ScoreBench[] = scoreTable().filter((s) => starterSet.has(s.id));
-  const cat = shellCatalog();
-
+/** The benchmark cards of the default selection: the best-quality benchmarks that fill a card with recent models. */
+function homeBenchmarks(all: BenchmarkCharts, asOf: string) {
+  const cards = all.charts.filter((c) => !c.community).flatMap((c) => {
+    const rows = defaultRows(decodeChart(all.models, c), asOf, c.higherIsBetter).sort((a, b) => (c.higherIsBetter ? b.value - a.value : a.value - b.value));
+    return rows.length >= CARD_BARS ? [{ c, rows: rows.slice(0, CARD_BARS) }] : [];
+  });
+  const counts = new Map<string, number>();
+  for (const { c } of cards) for (const cat of c.categories) counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  const card = (c: BenchmarkChart, rows: Bar[]): BenchCardData => ({ id: c.id, name: c.name, publisher: c.publisher, category: c.category, unit: c.unit, higher: c.higherIsBetter, rows });
   return {
-    stats: {
-      date: snap.date,
-      models: cat.totalModels,
-      benchmarks: cat.benchmarkCount,
-      community: cat.communityCount,
-      results: snap.observations.length,
-    },
-    index: {
-      bars: indexBars(index), size: index.benchmarks.length,
-      benchmarks: index.benchmarks.map((b) => ({ id: b.id, name: b.name })),
-    },
-    capTabs,
-    initialCap: capsAll[0] ?? null,
-    cost: { api: costBars(index), sub: costBars(subIndex) },
-    time: (tpt?.points ?? []).map((p) => metricBar(p, [`Open Index ${p.r.score.toFixed(1)}`])),
-    speed: metrics.speed.map((p) => metricBar(p, [`Open Index ${p.r.score.toFixed(1)}`])),
-    latency: (latency?.points ?? []).map((p) => metricBar(p, [`Open Index ${p.r.score.toFixed(1)}`])),
-    benchmarks: { initial, totalPrimary, categoryCounts },
-    starterScores,
-    weights: OPEN_INDEX.benchmarks.map((b) => b.id),
+    cards: cards.slice(0, HOME_CARDS).map(({ c, rows }) => card(c, rows)),
+    categories: [...counts.entries()].filter(([, n]) => n >= 3).sort((a, b) => categoryOrder(a[0]) - categoryOrder(b[0])).map(([id]) => id),
+    community: all.charts.filter((c) => c.community).map((c) => {
+      const seen = new Set<string>(), rows = decodeChart(all.models, c).sort((a, b) => (c.higherIsBetter ? b.value - a.value : a.value - b.value));
+      return card(c, rows.filter((r) => !seen.has(r.modelId) && !!seen.add(r.modelId)).slice(0, CARD_BARS));
+    }),
+  };
+}
+export interface BenchCardData { id: string; name: string; publisher: string; category: string; unit: string; higher: boolean; rows: Bar[] }
+
+/** Everything the home page draws first: only what the default selection shows. */
+export function homeData() {
+  const snap = snapshot(), cat = shellCatalog(), full = homeCharts(), caps = allCapabilities(), starters = new Set(STARTER_PICKS);
+  const first = <T extends Bar[]>(rows: T, higher = true) => defaultRows(rows, snap.date, higher);
+  return {
+    stats: { date: snap.date, models: cat.totalModels, benchmarks: cat.benchmarkCount, results: snap.observations.length },
+    size: cat.indexSize,
+    charts: {
+      index: first(full.index), cost: first(full.cost), costSub: first(full.costSub),
+      time: first(full.time, false), speed: first(full.speed), latency: first(full.latency, false),
+    } satisfies HomeCharts,
+    caps: caps.map((c) => ({ id: c.id, name: c.name })),
+    cap: { ...caps[0], bars: first(caps[0].bars) } as CapabilityData,
+    benchmarks: homeBenchmarks(benchmarkCharts(), snap.date),
+    starters: scoreTable().filter((s) => starters.has(s.id)),
   };
 }
 export type HomeData = ReturnType<typeof homeData>;
-
-/** Results on one benchmark for catalog models (the models the picker can toggle), plus cost bars where runs report one. The table below still lists every model. */
-export function benchmarkBars(id: string): { score: Bar[]; cost: Bar[] } {
-  const { obsByBenchmark, variantsById, modelsById } = snapshotIndex();
-  const inCatalog = new Set(shellCatalog().models.map((m) => m.id));
-  const score: Bar[] = [], cost: Bar[] = [];
-  for (const o of obsByBenchmark.get(id) ?? []) {
-    const v = variantsById.get(o.variantId), m = v && modelsById.get(v.modelId);
-    if (!v || !m || !inCatalog.has(m.id)) continue;
-    const b = { key: `${v.id}#${score.length}`, modelId: m.id, name: m.name, labId: m.labId, effort: v.effort, ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}) };
-    score.push({ ...b, value: +o.value.toPrecision(5), ...(o.costUsd != null ? { tip: [`Cost per task ${usd(o.costUsd)}`] } : {}) });
-    if (o.costUsd != null && o.costUsd > 0) cost.push({ ...b, value: +o.costUsd.toPrecision(4), tip: [`Score ${+o.value.toPrecision(4)}`] });
-  }
-  return { score, cost };
-}
 
 /** Capability axes, each model's best score, ranks, and field median per capability. */
 export function capabilityScores() {
@@ -170,55 +131,50 @@ export interface ModelRow {
   name: string;
   labId: string;
   releaseDate?: string;
-  efforts: string[];
   score?: number;
-  effort?: string;
-  measured: number;
   results: number;
   cost?: number;
   costSub?: number;
   speed?: number;
   open?: boolean;
-  paramsB?: number;
   best?: { name: string; rank: number; of: number };
 }
 
 /** Full Models directory: every LLM with results, led by Open Index ranked models. */
-export function modelsDirectory(): { rows: ModelRow[]; labs: { id: string; name: string }[]; indexSize: number; asOf: string } {
+export function modelsDirectory(): { rows: ModelRow[]; labs: { id: string; name: string; ranked: number; total: number }[]; asOf: string } {
   const snap = snapshot();
-  const { obsByModel, variantsByModel } = snapshotIndex();
+  const { obsByModel } = snapshotIndex();
   const cat = shellCatalog();
   const catById = new Map(cat.models.map((m) => [m.id, m]));
   const { axes, ranks } = capabilityScores();
   const axisName = new Map(axes.map((a) => [a.id, a.name]));
 
   const rows: ModelRow[] = [];
-  const usedLabs = new Set<string>();
   for (const m of snap.models) {
     if (m.kind !== "llm") continue;
     const obs = obsByModel.get(m.id);
     if (!obs?.length) continue;
-    usedLabs.add(m.labId);
     const cm = catById.get(m.id);
     const facts = modelFacts(m.id);
     const top = Object.entries(ranks[m.id] ?? {}).sort((a, b) => a[1][0] / a[1][1] - b[1][0] / b[1][1] || a[1][0] - b[1][0])[0];
     const results = cm?.results ?? new Set(obs.map((o) => o.benchmarkId)).size;
-    const efforts = cm?.efforts ?? reasoningEffortChips([...new Set((variantsByModel.get(m.id) ?? []).map((v) => v.effort))]);
     rows.push({
       id: m.id, name: m.name, labId: m.labId, ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}),
-      efforts, ...(cm?.score != null ? { score: cm.score } : {}), ...(cm?.effort ? { effort: cm.effort } : {}),
-      measured: cm?.measured ?? 0, results,
+      ...(cm?.score != null ? { score: cm.score } : {}), 
+      results,
       ...(cm?.cost != null ? { cost: cm.cost } : {}),
       ...(cm?.costSub != null ? { costSub: cm.costSub } : {}),
       ...(cm?.speed != null ? { speed: cm.speed } : {}),
       ...(facts?.openWeights !== undefined ? { open: facts.openWeights } : {}),
-      ...(facts?.paramsB ? { paramsB: facts.paramsB } : {}),
       ...(top ? { best: { name: axisName.get(top[0])!, rank: top[1][0], of: top[1][1] } } : {}),
     });
   }
   rows.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || b.results - a.results || a.name.localeCompare(b.name));
-  const labs = snap.labs.filter((l) => usedLabs.has(l.id)).map((l) => ({ id: l.id, name: l.name }));
-  return { rows, labs, indexSize: cat.indexSize, asOf: snap.date };
+  const labs = snap.labs.flatMap((l) => {
+    const own = rows.filter((r) => r.labId === l.id), ranked = own.filter((r) => r.score != null).length;
+    return own.length ? [{ id: l.id, name: l.name, ranked, total: own.length }] : [];
+  }).sort((a, b) => b.ranked - a.ranked || b.total - a.total || a.name.localeCompare(b.name));
+  return { rows, labs, asOf: snap.date };
 }
 
 const memoRanks: { v?: Map<string, Map<string, [number, number]>> } = {};
@@ -246,7 +202,6 @@ export function benchmarkRanks() {
 export interface ModelHighlightRow {
   benchmarkId: string;
   name: string;
-  category: string;
   effort: string;
   value: number;
   unit: string;
@@ -258,13 +213,11 @@ export interface ModelHighlightRow {
 export interface ModelResultRow {
   benchmarkId: string;
   name: string;
-  category: string;
   categories: string[];
   publisher: string;
   effort: string;
   value: number;
   unit: string;
-  higherIsBetter: boolean;
   rank?: [number, number];
   costUsd?: number;
   sourceUrl: string;
@@ -319,8 +272,8 @@ export function modelDetail(modelId: string) {
       const access = accessOf(r.benchmark);
       return {
         benchmarkId: r.benchmark.id, name: r.benchmark.name,
-        category: r.benchmark.category, categories: categoriesOf(r.benchmark), publisher: publisherOf(r.benchmark),
-        effort: r.effort, value: r.value, unit: r.benchmark.unit, higherIsBetter: r.benchmark.higherIsBetter,
+        categories: categoriesOf(r.benchmark), publisher: publisherOf(r.benchmark),
+        effort: r.effort, value: +r.value.toPrecision(6), unit: r.benchmark.unit,
         ...(rk ? { rank: rk } : {}), ...(r.costUsd != null ? { costUsd: r.costUsd } : {}),
         sourceUrl: r.sourceUrl, ...(access ? { access } : {}),
         ...(r.benchmark.community ? { community: true } : {}),
@@ -329,17 +282,18 @@ export function modelDetail(modelId: string) {
     })
     .sort((a, b) => (a.rank?.[0] ?? 9999) - (b.rank?.[0] ?? 9999) || (b.rank?.[1] ?? 0) - (a.rank?.[1] ?? 0));
 
-  // Best at & Weakest at: current primary score benchmarks with at least 15 models ranked.
+  // Best and weakest at: current score benchmarks with at least 15 models. Among equal places the better benchmark goes first; joke benchmarks score 0 and stay out.
+  const quality = qualityScores(), worth = (id: string) => quality.get(id) ?? 0;
   const highlightable: ModelHighlightRow[] = results
-    .filter((r) => !r.superseded && r.rank && r.rank[1] >= 15 && ["percent", "score", "elo"].includes(r.unit) && !["composite", "cost", "speed", "reliability", "other"].includes(r.category))
+    .filter((r) => !r.superseded && worth(r.benchmarkId) > 0 && r.rank && r.rank[1] >= 15 && ["percent", "score", "elo"].includes(r.unit) && !["composite", "cost", "speed", "reliability", "other"].includes(r.categories[0]))
     .map((r) => {
       const [rk, of] = r.rank!;
       const pct = of > 1 ? Math.max(0, Math.min(100, Math.round(100 * (1 - (rk - 1) / (of - 1))))) : 100;
-      return { benchmarkId: r.benchmarkId, name: r.name, category: categoryLabel(r.category), effort: r.effort, value: r.value, unit: r.unit, rank: rk, of, pct };
+      return { benchmarkId: r.benchmarkId, name: r.name, effort: r.effort, value: r.value, unit: r.unit, rank: rk, of, pct };
     });
-  const bestAt = highlightable.slice().sort((a, b) => a.rank - b.rank || b.of - a.of).slice(0, 5);
+  const bestAt = highlightable.slice().sort((a, b) => a.rank - b.rank || worth(b.benchmarkId) - worth(a.benchmarkId)).slice(0, 6);
   const bestIds = new Set(bestAt.map((x) => x.benchmarkId));
-  const weakestAt = highlightable.filter((x) => !bestIds.has(x.benchmarkId)).sort((a, b) => a.pct - b.pct || b.rank - a.rank).slice(0, 5);
+  const weakestAt = highlightable.filter((x) => !bestIds.has(x.benchmarkId)).sort((a, b) => a.pct - b.pct || worth(b.benchmarkId) - worth(a.benchmarkId)).slice(0, 6);
 
   const { axes, byModel, ranks, median } = capabilityScores();
   const lab = labsById.get(model.labId);

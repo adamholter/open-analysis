@@ -4,6 +4,7 @@
   "private": true,
   "license": "MIT",
   "scripts": {
+    "predev": "tsx scripts/build-public-data.ts",
     "dev": "next dev -p 48760",
     "prebuild": "tsx scripts/build-public-data.ts",
     "build": "next build",
